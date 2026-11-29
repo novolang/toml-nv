@@ -17,6 +17,7 @@
 // are pending until the next header, so a section may use its own
 // dotted keys more than once.
 
+use std.ascii
 use std.str
 use civil
 use tomlerror.{ TomlError }
@@ -144,7 +145,7 @@ fn parse_one_value(text: Str, max_depth: Int) -> Result<TomlValue, TomlError>
     var p = new_parser(text, max_depth)
     let none: [Str] = []
     skip_blank(var p)
-    let v = parse_value(p, 0, none, true)!
+    let v = parse_value(var p, 0, none, true)!
     skip_blank(var p)
     if p.pos < p.n
         return Err(fault_value(p, p.pos))
@@ -502,7 +503,7 @@ fn key_value(var p: Parser) -> Result<Unit, TomlError>
     for seg in rel
         list.push(abs, seg)
     let value_start = p.pos
-    let v = parse_value(p, 0, abs, p.header_in_array)!
+    let v = parse_value(var p, 0, abs, p.header_in_array)!
     let value_end = p.pos
     let hn = list.len(p.header)
     for i in 1..list.len(rel)
@@ -582,7 +583,7 @@ fn parse_value(var p: Parser, depth: Int, path: [Str],
     if b == '['
         return array_value(var p, depth)
     if b == '{'
-        return inline_table(p, depth, path, in_array)
+        return inline_table(var p, depth, path, in_array)
     if b == 't' or b == 'f'
         return boolean(var p)
     if b >= '0' and b <= '9' or b == '+' or b == '-' or b == 'i' or b == 'n'
@@ -613,7 +614,7 @@ fn token(var p: Parser) -> Str
 fn scalar(var p: Parser) -> Result<TomlValue, TomlError>
     let start = p.pos
     var tok = token(var p)
-    if is_date(tok) and str.len(tok) == 10 and byte(p) == ' ' and is_digit(byte_at(p, p.pos + 1)) and is_digit(byte_at(p, p.pos + 2)) and byte_at(p, p.pos + 3) == ':'
+    if is_date(tok) and str.len(tok) == 10 and byte(p) == ' ' and ascii.is_digit(byte_at(p, p.pos + 1)) and ascii.is_digit(byte_at(p, p.pos + 2)) and byte_at(p, p.pos + 3) == ':'
         p.pos = p.pos + 1
         tok = tok + " " + token(var p)
     let (l, c) = line_col(p.text, start)
@@ -630,9 +631,6 @@ fn scalar(var p: Parser) -> Result<TomlValue, TomlError>
         return Err(BadValue(l, c, tok))
     number(tok, l, c)
 
-fn is_digit(b: Int) -> Bool
-    b >= '0' and b <= '9'
-
 fn is_date(tok: Str) -> Bool
     str.len(tok) >= 10 and digits_at(tok, 0, 4) and str.byte_at_or(tok, 4, 0) == '-'
 
@@ -641,7 +639,7 @@ fn is_time(tok: Str) -> Bool
 
 fn digits_at(s: Str, from: Int, count: Int) -> Bool
     for i in from..from + count
-        if not is_digit(str.byte_at_or(s, i, 0))
+        if not ascii.is_digit(str.byte_at_or(s, i, 0))
             return false
     true
 
@@ -662,7 +660,7 @@ fn array_value(var p: Parser, depth: Int) -> Result<TomlValue, TomlError>
         if byte(p) == ']'
             p.pos = p.pos + 1
             return Ok(TomlArray(items))
-        list.push(items, parse_value(p, depth + 1, none, true)!)
+        list.push(items, parse_value(var p, depth + 1, none, true)!)
         skip_space(var p)!
         let b = byte(p)
         if b == ','
@@ -707,7 +705,7 @@ fn inline_table(var p: Parser, depth: Int, path: [Str],
         for seg in rel
             list.push(abs, seg)
         let value_start = p.pos
-        let v = parse_value(p, depth + 1, abs, in_array)!
+        let v = parse_value(var p, depth + 1, abs, in_array)!
         inline_insert(var p, node, rel, v, key_at, path)!
         count = count + 1
         if not in_array
@@ -943,21 +941,11 @@ fn math_min(a: Int, b: Int) -> Int
 fn hex_value(s: Str) -> Int
     var v = 0
     for i in 0..str.len(s)
-        let d = digit_value(str.byte_at_or(s, i, 0))
+        let d = ascii.hex_value(str.byte_at_or(s, i, 0))
         if d < 0 or d > 15
             return 0 - 1
         v = v * 16 + d
     v
-
-// A digit's value in bases up to 16, or -1.
-fn digit_value(b: Int) -> Int
-    if b >= '0' and b <= '9'
-        return b - '0'
-    if b >= 'a' and b <= 'f'
-        return b - 'a' + 10
-    if b >= 'A' and b <= 'F'
-        return b - 'A' + 10
-    0 - 1
 
 // ── Numbers ───────────────────────────────────────────────────────────
 
@@ -1006,7 +994,7 @@ fn grouped(s: Str, base: Int) -> Bool
             if i == 0 or i == n - 1 or str.byte_at_or(s, i + 1, 0) == '_'
                 return false
         else
-            let d = digit_value(b)
+            let d = ascii.hex_value(b)
             if d < 0 or d >= base
                 return false
     true
@@ -1052,7 +1040,7 @@ fn radix_value(s: Str, base: Int) -> ?Int
     var v = 0
     let limit = 9223372036854775807
     for i in 0..str.len(s)
-        let d = digit_value(str.byte_at_or(s, i, 0))
+        let d = ascii.hex_value(str.byte_at_or(s, i, 0))
         if v > (limit - d) / base
             return None
         v = v * base + d
@@ -1109,7 +1097,7 @@ fn time_part(tok: Str, from: Int, l: Int, c: Int) -> Result<(civil.CivilTime, In
         at = at + 1
         var count = 0
         for i in at..str.len(tok)
-            if not is_digit(str.byte_at_or(tok, i, 0))
+            if not ascii.is_digit(str.byte_at_or(tok, i, 0))
                 break
             if count < 9
                 nano = nano * 10 + (str.byte_at_or(tok, i, 0) - '0')

@@ -5,6 +5,10 @@ All notable changes to toml-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.4 — 2026-11-29
+
+`tomlparse` calls `ascii.is_digit` and `ascii.hex_value` in place of its private `is_digit` and `digit_value`, which are removed.  The calls of `parse_value` and `inline_table` that pass the parser write `var p`, as the 0.26 compiler asks (E2050).  No signature and no answer changed.  This release requires novo 0.26.3 or later.
+
 ## 0.1.3 — 2026-11-03
 
 This release requires novo 0.23.0 or later.
