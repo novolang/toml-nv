@@ -924,18 +924,13 @@ fn escape(var p: Parser) -> Result<Str, TomlError>
         let v = hex_value(hex)
         let (l, col) = line_col(p.text, at)
         if str.len(hex) != width or v < 0
-            return Err(BadEscape(l, col, str.slice(p.text, at, math_min(at + 2 + width, p.n))))
+            return Err(BadEscape(l, col, str.slice(p.text, at, math.min(at + 2 + width, p.n))))
         p.pos = at + 2 + width
         if v >= 55296 and v <= 57343 or v > 1114111
             return Err(BadUnicodeEscape(l, col, v))
         return Ok(str.from_char(v))
     let (l, col) = line_col(p.text, at)
-    Err(BadEscape(l, col, str.slice(p.text, at, math_min(at + 2, p.n))))
-
-fn math_min(a: Int, b: Int) -> Int
-    if a < b
-        return a
-    b
+    Err(BadEscape(l, col, str.slice(p.text, at, math.min(at + 2, p.n))))
 
 // The value of a run of hexadecimal digits, or -1.
 fn hex_value(s: Str) -> Int
@@ -1233,11 +1228,8 @@ fn escape_for(b: Int) -> Str
     if b == 12
         return "\\f"
     if is_control(b)
-        return "\\u00" + hex_digit(b / 16) + hex_digit(b % 16)
+        return "\\u00" + str.from_byte(ascii.hex_digit(b / 16, true)) + str.from_byte(ascii.hex_digit(b % 16, true))
     ""
-
-fn hex_digit(d: Int) -> Str
-    str.slice("0123456789ABCDEF", d, d + 1)
 
 // The offset of the first byte that is not part of valid UTF-8, or -1.
 // Overlong forms, surrogates and values past U+10FFFF are refused.
