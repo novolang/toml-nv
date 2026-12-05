@@ -23,6 +23,7 @@
 // whole of TOML 1.0.0, with the line and the column of every refusal.
 
 use std.bytes
+use tomllimits.{ TomlLimits }
 use tomlparse
 use tomlnode
 use tomlerror
@@ -32,8 +33,11 @@ use tomlerror
 // The result is always a `TomlTable`.  A TOML document is a table,
 // and an empty document is an empty table, so `""` is `Ok`.
 //
-// Nesting is bounded at `default_depth`; `parse_with_depth` is the
-// same function with the bound as a parameter.
+// The document is read within the default `TomlLimits`: nesting, the
+// length of a key and of a string, the size of one array or table, the
+// number of values and the size of the document are bounded, and a
+// document past a bound is `TooDeep` or `TooLarge`.  `parse_with` takes
+// other limits.  The read takes time in proportion to the document.
 //
 // ```novo
 // use tomlread
@@ -45,7 +49,27 @@ use tomlerror
 //         Err(e)  => println(e.message())
 // ```
 pub fn parse(text: Str) -> Result<TomlValue, TomlError>
-    parse_with_depth(text, default_depth())
+    parse_with(text, TomlLimits {  })
+
+// `parse` within the limits the caller names.
+//
+// A document past one of them is `TooDeep` or `TooLarge`, with the line
+// and the column where the reader met it.  `TomlLimits` lists the
+// limits and their defaults, which are what `parse` uses.
+//
+// ```novo
+// use tomlread
+// use tomllimits
+//
+// fn main() [io]
+//     match tomlread.parse_with("a = \"a long string\"\n", TomlLimits { max_str_bytes: 8 })
+//         Ok(_)  => println("read")
+//         Err(e) => println(e.message())
+// ```
+pub fn parse_with(text: Str, limits: TomlLimits) -> Result<TomlValue, TomlError>
+    match tomlparse.parse_document(text, limits, false)
+        Ok(d)  => Ok(d.value)
+        Err(e) => Err(e)
 
 // `parse` with the nesting bound named.
 //
@@ -62,9 +86,7 @@ pub fn parse(text: Str) -> Result<TomlValue, TomlError>
 //         Err(_) => println("too deep")
 // ```
 pub fn parse_with_depth(text: Str, max_depth: Int) -> Result<TomlValue, TomlError>
-    match tomlparse.parse_document(text, max_depth)
-        Ok(d)  => Ok(d.value)
-        Err(e) => Err(e)
+    parse_with(text, tomllimits.with_depth(max_depth))
 
 // The nesting bound `parse` uses: 64.
 //
@@ -95,7 +117,7 @@ pub fn default_depth() -> Int
 //         Err(_) => println("not toml")
 // ```
 pub fn parse_bytes(input: Bytes) -> Result<TomlValue, TomlError>
-    parse_bytes_with_depth(input, default_depth())
+    parse_bytes_with(input, TomlLimits {  })
 
 // Parse a single TOML value: the right-hand side of a `=`, with no key
 // and no document around it.
@@ -114,7 +136,7 @@ pub fn parse_bytes(input: Bytes) -> Result<TomlValue, TomlError>
 //         Err(_) => println("no")
 // ```
 pub fn parse_value(text: Str) -> Result<TomlValue, TomlError>
-    tomlparse.parse_one_value(text, default_depth())
+    tomlparse.parse_one_value(text, TomlLimits {  })
 
 // Read a whole stream and parse what it held, charged exactly what the
 // stream costs.
@@ -144,7 +166,7 @@ pub fn parse_value(text: Str) -> Result<TomlValue, TomlError>
 //         Err(e) => println(tomlerror.render(e, "config.toml"))
 // ```
 pub fn read_all<S: Read[e]>(src: S) -> Result<TomlValue, TomlError> [e]
-    read_all_with_depth(src, default_depth())
+    read_all_with(src, TomlLimits {  })
 
 // `read_all` with the nesting bound named.
 //
@@ -164,7 +186,33 @@ pub fn read_all<S: Read[e]>(src: S) -> Result<TomlValue, TomlError> [e]
 //                 Err(_) => println("bad document")
 // ```
 pub fn read_all_with_depth<S: Read[e]>(src: S, max_depth: Int) -> Result<TomlValue, TomlError> [e]
+    read_all_with(src, tomllimits.with_depth(max_depth))
+
+// `read_all` within the limits the caller names.
+//
+// The stream is read only as far as `max_total_bytes`: a stream that
+// holds more is `TooLarge` as soon as the bytes read pass the limit,
+// and the rest is not read.
+//
+// ```novo
+// use tomlread
+// use tomllimits
+//
+// fn load(f: File) -> Result<TomlValue, TomlError> [io, fs]
+//     tomlread.read_all_with(f, TomlLimits { max_total_bytes: 1048576 })
+//
+// fn main() [io, fs]
+//     match File.open_read("config.toml")
+//         None    => println("no such file")
+//         Some(f) =>
+//             let h: File = f
+//             match load(h)
+//                 Ok(_)  => println("loaded")
+//                 Err(e) => println(e.message())
+// ```
+pub fn read_all_with<S: Read[e]>(src: S, limits: TomlLimits) -> Result<TomlValue, TomlError> [e]
     var chunks: [Bytes] = []
+    var total = 0
     loop
         match src.read(4096)
             Err(e)    =>
@@ -172,8 +220,11 @@ pub fn read_all_with_depth<S: Read[e]>(src: S, max_depth: Int) -> Result<TomlVal
             Ok(chunk) =>
                 if bytes.len(chunk) == 0
                     break
+                total = total + bytes.len(chunk)
+                if total > limits.max_total_bytes
+                    return Err(TooLarge(1, 1, "size of the document in bytes", limits.max_total_bytes))
                 list.push(chunks, bytes.clone(chunk))
-    parse_bytes_with_depth(bytes.concat(chunks), max_depth)
+    parse_bytes_with(bytes.concat(chunks), limits)
 
 // The line and column a parse would stop at, for a caller that wants
 // to check a document without keeping the tree.
@@ -195,10 +246,24 @@ pub fn check(text: Str) -> ?TomlError
         Ok(_)  => None
         Err(e) => Some(e)
 
-// `parse_bytes` with the nesting bound named.  A zero byte is refused
-// before the bytes become text, because the conversion stops at one.
-fn parse_bytes_with_depth(input: Bytes, max_depth: Int) -> Result<TomlValue, TomlError>
+// `parse_bytes` within the limits the caller names.
+//
+// A zero byte is refused before the bytes become text, because the
+// conversion stops at one.
+//
+// ```novo
+// use tomlread
+// use tomllimits
+//
+// fn main() [io]
+//     match tomlread.parse_bytes_with(bytes.from_str("a = 1\n"), TomlLimits { max_total_bytes: 4 })
+//         Ok(_)  => println("ok")
+//         Err(e) => println(e.message())
+// ```
+pub fn parse_bytes_with(input: Bytes, limits: TomlLimits) -> Result<TomlValue, TomlError>
     let n = bytes.len(input)
+    if n > limits.max_total_bytes
+        return Err(TooLarge(1, 1, "size of the document in bytes", limits.max_total_bytes))
     var line = 1
     var start = 0
     for i in 0..n
@@ -208,4 +273,4 @@ fn parse_bytes_with_depth(input: Bytes, max_depth: Int) -> Result<TomlValue, Tom
         if b == '\n'
             line = line + 1
             start = i + 1
-    parse_with_depth(bytes.to_str(input), max_depth)
+    parse_with(bytes.to_str(input), limits)

@@ -1,0 +1,57 @@
+// tomllimits.nv — the bounds a document is read within.
+//
+// A TOML document often comes from outside the program that reads it:
+// a configuration uploaded to a service, a manifest in a repository, a
+// file a user opens.  The reader holds every document to a set of
+// limits, so that the time and the memory a read takes stay in
+// proportion to the document and inside bounds the caller chose.  A
+// document past a limit is an error that names the limit, with the line
+// and the column where the reader met it.
+
+// The limits a document is read within.
+//
+// Every member has a default, so `TomlLimits {}` is the defaults and
+// `TomlLimits { max_depth: 16 }` changes one of them.
+// `tomlread.parse`, `tomlread.parse_bytes`, `tomlread.read_all` and
+// `tomledit.parse` read with the defaults; `tomlread.parse_with`,
+// `tomlread.parse_bytes_with`, `tomlread.read_all_with` and
+// `tomledit.parse_with` take limits.
+//
+// | Member | Default | What it bounds | At the limit |
+// |---|---|---|---|
+// | `max_depth` | 64 | arrays and inline tables nested inside one another, and the segments of a table's path from the root: a header's, a dotted key's below its header, and an inline table's keys below it | `TooDeep` |
+// | `max_key_bytes` | 4096 | the bytes of a table's or a key's whole path from the root, one byte for each dot included | `TooLarge` |
+// | `max_str_bytes` | 16 MiB | the bytes one string occupies in the document | `TooLarge` |
+// | `max_items` | 1048576 | the elements of one array, the keys of one table and the tables of one array of tables | `TooLarge` |
+// | `max_nodes` | 4194304 | the values and tables of the whole document | `TooLarge` |
+// | `max_total_bytes` | 64 MiB | the bytes of the whole document | `TooLarge` |
+//
+// ```novo
+// use tomllimits
+// use tomlread
+//
+// fn main() [io]
+//     let small = TomlLimits { max_total_bytes: 65536, max_depth: 8 }
+//     match tomlread.parse_with("a.b.c = 1\n", small)
+//         Ok(_)  => println("read")
+//         Err(e) => println(e.message())
+// ```
+pub struct TomlLimits
+    max_depth: Int = 64
+    max_key_bytes: Int = 4096
+    max_str_bytes: Int = 16777216
+    max_items: Int = 1048576
+    max_nodes: Int = 4194304
+    max_total_bytes: Int = 67108864
+
+// The limits `tomlread.parse` uses, with nesting bounded at `depth`
+// instead of 64.
+//
+// ```novo
+// use tomllimits
+//
+// fn main() [io]
+//     println("${tomllimits.with_depth(8).max_depth}")    // 8
+// ```
+pub fn with_depth(depth: Int) -> TomlLimits
+    TomlLimits { max_depth: depth }

@@ -8,19 +8,28 @@
 // The parser is recursive descent over bytes.  The document under
 // construction is a store of nodes, each a table, an array of tables or
 // a value, joined by edges named by key.  The rules about which table
-// may be defined or extended where follow Python's `tomllib`, which
-// tracks two flags per table path.  A table is "explicit" when a
-// `[header]` or a dotted key has defined it, and "frozen" when it is an
-// inline table or a static array, which nothing may extend.  A header
-// may not define an explicit or frozen table again, and a dotted key
-// may not reach into a table a header defined.  Flags a dotted key sets
-// are pending until the next header, so a section may use its own
-// dotted keys more than once.
+// may be defined or extended where follow Python's `tomllib`.  A table
+// is "explicit" when a `[header]` or a dotted key has defined it, and
+// "frozen" when it is an inline table or a static array, which nothing
+// may extend.  A header may not define an explicit or frozen table
+// again, and a dotted key may not reach into a table a header defined.
+// Flags a dotted key sets are pending until the next header, so a
+// section may use its own dotted keys more than once.
+//
+// The flags are kept on the nodes of the store.  A path is resolved by
+// following edges from the root, one map lookup per segment, and a key
+// below a header is resolved from the header's own table.  So each key
+// and each header costs time in proportion to its own length, and
+// reading a document takes time in proportion to the document.  The
+// limits of a `TomlLimits` bound the depth, the length of a path, the
+// length of a string, the size of one array or table, the number of
+// values and the size of the document.
 
 use std.ascii
 use std.str
 use civil
 use tomlerror.{ TomlError }
+use tomllimits.{ TomlLimits }
 use tomlnode
 
 // What a node of the store is.
@@ -33,7 +42,8 @@ fn kind_array_of_tables() -> Int
 fn kind_value() -> Int
     2
 
-// The two flags, and the same two applied to every table beneath.
+// The flags of a node.  A frozen node is frozen with every table
+// beneath it.
 fn flag_explicit() -> Int
     1
 
@@ -89,37 +99,51 @@ struct Parsed
 struct Parser
     text: Str
     n: Int
-    max_depth: Int
+    limits: TomlLimits
+    // Whether the spans `tomledit` reads are recorded.
+    spans: Bool
+    // The offset of the first byte of every line, for positions.
+    starts: [Int]
     var pos: Int
     var kind: [Int]
     var value: [TomlValue]
     var def_at: [Int]
+    var flags: [Int]
+    var size: [Int]
     var first_edge: [Int]
     var last_edge: [Int]
     var edge_key: [Str]
     var edge_child: [Int]
     var edge_next: [Int]
     var edge_index: HashMap<Str, Int>
-    var flag_keys: [Str]
-    var flag_bits: [Int]
-    var pending: [[Str]]
+    // How many values and tables the document has made.
+    var nodes: Int
+    // The tables dotted keys passed through since the last header.
+    var pending: [Int]
+    // The current section: its path, its table, and the bytes of its
+    // path as `max_key_bytes` counts them.
     var header: [Str]
+    var header_node: Int
+    var header_bytes: Int
     var header_in_array: Bool
     var section: Int
     var pairs: [PairSpan]
     var sections: [SectionSpan]
     var inlines: [InlineSpan]
 
-// Parse a whole document.
-fn parse_document(text: Str, max_depth: Int) -> Result<Parsed, TomlError>
+// Parse a whole document.  `spans` records where each pair, section
+// and inline table sits, which only `tomledit` reads.
+fn parse_document(text: Str, limits: TomlLimits, spans: Bool) -> Result<Parsed, TomlError>
+    within_size(text, limits)!
     let bad = utf8_error(text)
     if bad >= 0
         let (l, c) = line_col(text, bad)
         return Err(UnexpectedByte(l, c, str.byte_at_or(text, bad, 0)))
-    var p = new_parser(text, max_depth)
+    var p = new_parser(text, limits, spans)
     let root = new_node(var p, kind_table(), tomlnode.empty_table(), 0)
     let none: [Str] = []
     list.push(p.sections, SectionSpan { segs: none, start: 0, body: 0, in_array: false })
+    p.header_node = root
     loop
         skip_blank(var p)
         if p.pos >= p.n
@@ -137,15 +161,16 @@ fn parse_document(text: Str, max_depth: Int) -> Result<Parsed, TomlError>
     Ok(Parsed { value: build(p, root), pairs: p.pairs, sections: p.sections, inlines: p.inlines })
 
 // Parse one value, the whole text, with nothing after it.
-fn parse_one_value(text: Str, max_depth: Int) -> Result<TomlValue, TomlError>
+fn parse_one_value(text: Str, limits: TomlLimits) -> Result<TomlValue, TomlError>
+    within_size(text, limits)!
     let bad = utf8_error(text)
     if bad >= 0
         let (l, c) = line_col(text, bad)
         return Err(UnexpectedByte(l, c, str.byte_at_or(text, bad, 0)))
-    var p = new_parser(text, max_depth)
+    var p = new_parser(text, limits, false)
     let none: [Str] = []
     skip_blank(var p)
-    let v = parse_value(var p, 0, none, true)!
+    let v = parse_value(var p, 0, none, 0, 0, true)!
     skip_blank(var p)
     if p.pos < p.n
         return Err(fault_value(p, p.pos))
@@ -153,33 +178,51 @@ fn parse_one_value(text: Str, max_depth: Int) -> Result<TomlValue, TomlError>
 
 // Parse a dotted key: the whole text, with nothing after it.
 fn parse_key_text(text: Str) -> Result<[Str], TomlError>
-    var p = new_parser(text, 1)
+    let limits = TomlLimits {  }
+    within_size(text, limits)!
+    var p = new_parser(text, limits, false)
     let segs = parse_key(var p)!
     skip_blank(var p)
     if p.pos < p.n
-        let (l, c) = line_col(text, p.pos)
+        let (l, c) = pos_of(p, p.pos)
         return Err(BadKey(l, c, text))
     Ok(segs)
 
-fn new_parser(text: Str, max_depth: Int) -> Parser
+// Refuse a text longer than the document limit before reading it.
+fn within_size(text: Str, limits: TomlLimits) -> Result<Unit, TomlError>
+    if str.len(text) > limits.max_total_bytes
+        return Err(TooLarge(1, 1, "size of the document in bytes", limits.max_total_bytes))
+    Ok(())
+
+fn new_parser(text: Str, limits: TomlLimits, spans: Bool) -> Parser
+    var starts: [Int] = [0]
+    let n = str.len(text)
+    for i in 0..n
+        if str.byte_at_or(text, i, 0) == '\n'
+            list.push(starts, i + 1)
     Parser {
         text: text,
-        n: str.len(text),
-        max_depth: max_depth,
+        n: n,
+        limits: limits,
+        spans: spans,
+        starts: starts,
         pos: 0,
         kind: [],
         value: [],
         def_at: [],
+        flags: [],
+        size: [],
         first_edge: [],
         last_edge: [],
         edge_key: [],
         edge_child: [],
         edge_next: [],
         edge_index: HashMap.new(),
-        flag_keys: [],
-        flag_bits: [],
+        nodes: 0,
         pending: [],
         header: [],
+        header_node: 0,
+        header_bytes: 0,
         header_in_array: false,
         section: 0,
         pairs: [],
@@ -192,9 +235,24 @@ fn new_node(var p: Parser, kind: Int, v: TomlValue, at: Int) -> Int
     list.push(p.kind, kind)
     list.push(p.value, v)
     list.push(p.def_at, at)
+    list.push(p.flags, 0)
+    list.push(p.size, 0)
     list.push(p.first_edge, 0 - 1)
     list.push(p.last_edge, 0 - 1)
     list.len(p.kind) - 1
+
+// A table the document makes, counted against `max_nodes`.
+fn new_table(var p: Parser, kind: Int, at: Int) -> Result<Int, TomlError>
+    count_node(var p, at)!
+    Ok(new_node(var p, kind, tomlnode.empty_table(), at))
+
+// Count one value or table against `max_nodes`.
+fn count_node(var p: Parser, at: Int) -> Result<Unit, TomlError>
+    p.nodes = p.nodes + 1
+    if p.nodes > p.limits.max_nodes
+        let (l, c) = pos_of(p, at)
+        return Err(TooLarge(l, c, "number of values in the document", p.limits.max_nodes))
+    Ok(())
 
 fn child_of(p: Parser, node: Int, key: Str) -> Int
     let e = p.edge_index.get("${node}/${key}") ?? 0 - 1
@@ -202,7 +260,20 @@ fn child_of(p: Parser, node: Int, key: Str) -> Int
         return e
     p.edge_child[e]
 
-fn add_child(var p: Parser, node: Int, key: Str, child: Int)
+// The child of `node` at `key`, or the last table of it when it is an
+// array of tables, or -1.
+fn step(p: Parser, node: Int, key: Str) -> Int
+    let c = child_of(p, node, key)
+    if c >= 0 and p.kind[c] == kind_array_of_tables()
+        return last_element(p, c)
+    c
+
+// Add an edge, counting it against `max_items` of its table.
+fn add_child(var p: Parser, node: Int, key: Str, child: Int, at: Int) -> Result<Unit, TomlError>
+    p.size[node] = p.size[node] + 1
+    if p.size[node] > p.limits.max_items
+        let (l, c) = pos_of(p, at)
+        return Err(TooLarge(l, c, "number of items in one array or table", p.limits.max_items))
     let e = list.len(p.edge_key)
     list.push(p.edge_key, key)
     list.push(p.edge_child, child)
@@ -213,38 +284,46 @@ fn add_child(var p: Parser, node: Int, key: Str, child: Int)
         p.edge_next[p.last_edge[node]] = e
     p.last_edge[node] = e
     p.edge_index.insert("${node}/${key}", e)
+    Ok(())
 
 // The last table of an array of tables.
 fn last_element(p: Parser, node: Int) -> Int
     p.edge_child[p.last_edge[node]]
 
-// The table at `segs`, created where missing, stepping into the last
-// table of every array of tables on the way.  A value on the way is a
-// key defined twice.
-fn nest(var p: Parser, segs: [Str], at: Int) -> Result<Int, TomlError>
-    var cur = 0
+// The table at `segs` below `from`, created where missing, stepping
+// into the last table of every array of tables on the way.  A value on
+// the way is a key defined twice; `prefix` is the path of `from`, for
+// the error.  The tables passed through are added to `passed`.
+fn nest_from(var p: Parser, from: Int, prefix: [Str], segs: [Str], at: Int,
+             var passed: [Int]) -> Result<Int, TomlError>
+    var cur = from
     for i in 0..list.len(segs)
         var c = child_of(p, cur, segs[i])
         if c < 0
-            c = new_node(var p, kind_table(), tomlnode.empty_table(), at)
-            add_child(var p, cur, segs[i], c)
+            c = new_table(var p, kind_table(), at)!
+            add_child(var p, cur, segs[i], c, at)!
         if p.kind[c] == kind_array_of_tables()
             c = last_element(p, c)
         if p.kind[c] == kind_value()
-            return Err(fault_duplicate(p, at, segs[0:i + 1], c))
+            return Err(fault_duplicate(p, at, joined(prefix, segs[0:i + 1]), c))
+        list.push(passed, c)
         cur = c
     Ok(cur)
+
+// The table at `segs` from the root, created where missing.
+fn nest(var p: Parser, segs: [Str], at: Int) -> Result<Int, TomlError>
+    let none: [Str] = []
+    var passed: [Int] = []
+    nest_from(var p, 0, none, segs, at, var passed)
 
 // The node at `segs` without creating anything, or -1.
 fn node_at(p: Parser, segs: [Str]) -> Int
     var cur = 0
     for seg in segs
-        let c = child_of(p, cur, seg)
+        let c = step(p, cur, seg)
         if c < 0
             return 0 - 1
         cur = c
-        if p.kind[cur] == kind_array_of_tables()
-            cur = last_element(p, cur)
     cur
 
 // Whether the path from the root to `segs` passes through an array of
@@ -283,73 +362,31 @@ fn build(p: Parser, node: Int) -> TomlValue
 
 // ── The flags ─────────────────────────────────────────────────────────
 
-// A path as one string, each segment prefixed by its length, so that
-// the encoding of a path is a prefix of the encoding of every path
-// beneath it and of no other.
-fn flag_key(segs: [Str]) -> Str
-    var out = ""
+fn has(p: Parser, node: Int, flag: Int) -> Bool
+    p.flags[node] / flag % 2 == 1
+
+fn mark(var p: Parser, node: Int, flag: Int)
+    if not has(p, node, flag)
+        p.flags[node] = p.flags[node] + flag
+
+// Whether the table at `segs`, or a table above it, is frozen, and
+// whether the table itself is explicit.  A path the store does not hold
+// in full is neither.
+fn path_flags(p: Parser, segs: [Str]) -> (Bool, Bool)
+    var cur = 0
     for seg in segs
-        out = out + "${str.len(seg)}:${seg};"
-    out
-
-fn flag_slot(p: Parser, key: Str) -> Int
-    for i in 0..list.len(p.flag_keys)
-        if p.flag_keys[i] == key
-            return i
-    0 - 1
-
-// Set a flag on `segs`, on the table itself or, with `recursive`, on
-// every table beneath it too.
-fn set_flag(var p: Parser, segs: [Str], flag: Int, recursive: Bool)
-    for i in 1..list.len(segs) + 1
-        let k = flag_key(segs[0:i])
-        if flag_slot(p, k) < 0
-            list.push(p.flag_keys, k)
-            list.push(p.flag_bits, 0)
-    let at = flag_slot(p, flag_key(segs))
-    var bit = flag
-    if recursive
-        bit = flag * 4
-    p.flag_bits[at] = bits_or(p.flag_bits[at], bit)
-
-fn has_flag(p: Parser, segs: [Str], flag: Int) -> Bool
-    let n = list.len(segs)
-    if n == 0
-        return false
-    for i in 1..n
-        let at = flag_slot(p, flag_key(segs[0:i]))
-        if at < 0
-            return false
-        if bits_has(p.flag_bits[at], flag * 4)
-            return true
-    let at = flag_slot(p, flag_key(segs))
-    at >= 0 and (bits_has(p.flag_bits[at], flag) or bits_has(p.flag_bits[at], flag * 4))
-
-// Forget every flag on `segs` and beneath it: a new table of an array
-// of tables starts clean.
-fn unset_all(var p: Parser, segs: [Str])
-    let k = flag_key(segs)
-    var keys: [Str] = []
-    var marks: [Int] = []
-    for i in 0..list.len(p.flag_keys)
-        if not str.starts_with(p.flag_keys[i], k)
-            list.push(keys, p.flag_keys[i])
-            list.push(marks, p.flag_bits[i])
-    p.flag_keys = keys
-    p.flag_bits = marks
+        let c = step(p, cur, seg)
+        if c < 0
+            return (false, false)
+        if has(p, c, flag_frozen())
+            return (true, false)
+        cur = c
+    (false, has(p, cur, flag_explicit()))
 
 fn finalize_pending(var p: Parser)
-    for segs in p.pending
-        set_flag(var p, segs, flag_explicit(), false)
+    for node in p.pending
+        mark(var p, node, flag_explicit())
     p.pending = []
-
-fn bits_or(a: Int, b: Int) -> Int
-    if bits_has(a, b)
-        return a
-    a + b
-
-fn bits_has(a: Int, b: Int) -> Bool
-    a / b % 2 == 1
 
 // ── Lines ─────────────────────────────────────────────────────────────
 
@@ -436,6 +473,8 @@ fn header(var p: Parser) -> Result<Unit, TomlError>
     skip_blank(var p)
     let key_at = p.pos
     let segs = parse_key(var p)!
+    let bytes = key_bytes(segs)
+    within_path(p, key_at, list.len(segs), bytes)!
     skip_blank(var p)
     if byte(p) != ']'
         return Err(fault_header(p, p.pos, "is not closed with ]"))
@@ -445,46 +484,50 @@ fn header(var p: Parser) -> Result<Unit, TomlError>
             return Err(fault_header(p, p.pos, "for an array of tables is not closed with ]]"))
         p.pos = p.pos + 1
     finalize_pending(var p)
+    var t = 0
     if aot
-        array_table(var p, segs, key_at)!
+        t = array_table(var p, segs, key_at)!
     else
-        plain_table(var p, segs, key_at)!
+        t = plain_table(var p, segs, key_at)!
     end_of_line(var p)!
     p.header = segs[:]
+    p.header_node = t
+    p.header_bytes = bytes
     p.header_in_array = aot or through_array(p, segs)
     list.push(p.sections, SectionSpan { segs: segs, start: start, body: p.pos, in_array: p.header_in_array })
     p.section = list.len(p.sections) - 1
     Ok(())
 
 // `[a.b]`: define the table once.
-fn plain_table(var p: Parser, segs: [Str], at: Int) -> Result<Unit, TomlError>
-    if has_flag(p, segs, flag_explicit()) or has_flag(p, segs, flag_frozen())
+fn plain_table(var p: Parser, segs: [Str], at: Int) -> Result<Int, TomlError>
+    let (frozen, explicit) = path_flags(p, segs)
+    if frozen or explicit
         let existing = child_at(p, segs)
         if existing >= 0 and p.kind[existing] == kind_array_of_tables()
             return Err(fault_kind(p, at, segs))
         return Err(fault_duplicate(p, at, segs, node_at(p, segs)))
-    set_flag(var p, segs, flag_explicit(), false)
     let t = nest(var p, segs, at)!
+    mark(var p, t, flag_explicit())
     p.def_at[t] = at
-    Ok(())
+    Ok(t)
 
-// `[[a.b]]`: append a table to the array.
-fn array_table(var p: Parser, segs: [Str], at: Int) -> Result<Unit, TomlError>
-    if has_flag(p, segs, flag_frozen())
+// `[[a.b]]`: append a table to the array.  The new table starts with no
+// flags, so the tables beneath it may be defined again.
+fn array_table(var p: Parser, segs: [Str], at: Int) -> Result<Int, TomlError>
+    if path_flags(p, segs).0
         return Err(fault_kind(p, at, segs))
-    unset_all(var p, segs)
-    set_flag(var p, segs, flag_explicit(), false)
     let n = list.len(segs)
     let parent = nest(var p, segs[0:n - 1], at)!
     var arr = child_of(p, parent, segs[n - 1])
     if arr < 0
         arr = new_node(var p, kind_array_of_tables(), tomlnode.empty_table(), at)
-        add_child(var p, parent, segs[n - 1], arr)
+        add_child(var p, parent, segs[n - 1], arr, at)!
     else if p.kind[arr] != kind_array_of_tables()
         return Err(fault_kind(p, at, segs))
-    let t = new_node(var p, kind_table(), tomlnode.empty_table(), at)
-    add_child(var p, arr, "", t)
-    Ok(())
+    let t = new_table(var p, kind_table(), at)!
+    add_child(var p, arr, "", t, at)!
+    mark(var p, t, flag_explicit())
+    Ok(t)
 
 // The node at `segs` itself, not stepping into an array's last table.
 fn child_at(p: Parser, segs: [Str]) -> Int
@@ -494,50 +537,90 @@ fn child_at(p: Parser, segs: [Str]) -> Int
 fn key_value(var p: Parser) -> Result<Unit, TomlError>
     let key_at = p.pos
     let rel = parse_key(var p)!
+    let nrel = list.len(rel)
+    let level = list.len(p.header) + nrel
+    let bytes = p.header_bytes + key_bytes(rel) + (if list.len(p.header) > 0 then 1 else 0)
+    within_path(p, key_at, level, bytes)!
     skip_blank(var p)
     if byte(p) != '='
         return Err(fault_key(p, key_at))
     p.pos = p.pos + 1
     skip_blank(var p)
-    var abs = p.header[:]
-    for seg in rel
-        list.push(abs, seg)
+    // The whole path is built only for the spans and for an inline
+    // table's own spans and errors.
+    var abs: [Str] = []
+    if p.spans or byte(p) == '{'
+        abs = joined(p.header, rel)
     let value_start = p.pos
-    let v = parse_value(var p, 0, abs, p.header_in_array)!
+    let v = parse_value(var p, 0, abs, level, bytes, p.header_in_array)!
     let value_end = p.pos
-    let hn = list.len(p.header)
-    for i in 1..list.len(rel)
-        let cont = abs[0:hn + i]
-        if has_flag(p, cont, flag_explicit())
-            return Err(fault_duplicate(p, key_at, cont, node_at(p, cont)))
-        list.push(p.pending, cont[:])
-    let n = list.len(abs)
-    let parent_segs = abs[0:n - 1]
-    if has_flag(p, parent_segs, flag_frozen())
-        return Err(fault_duplicate(p, key_at, parent_segs, node_at(p, parent_segs)))
-    let parent = nest(var p, parent_segs, key_at)!
-    let last = abs[n - 1]
+    // The tables the key passes through below its section's table, as
+    // far as they exist: none may be one a header defined, nor frozen.
+    var cur = p.header_node
+    for i in 0..nrel - 1
+        let c = step(p, cur, rel[i])
+        if c < 0
+            break
+        if has(p, c, flag_explicit())
+            return Err(fault_duplicate(p, key_at, joined(p.header, rel[0:i + 1]), c))
+        cur = c
+    cur = p.header_node
+    for i in 0..nrel - 1
+        let c = step(p, cur, rel[i])
+        if c < 0
+            break
+        if has(p, c, flag_frozen())
+            let parent_segs = joined(p.header, rel[0:nrel - 1])
+            return Err(fault_duplicate(p, key_at, parent_segs, node_at(p, parent_segs)))
+        cur = c
+    var passed: [Int] = []
+    let parent = nest_from(var p, p.header_node, p.header, rel[0:nrel - 1], key_at, var passed)!
+    list.append(p.pending, passed)
+    let last = rel[nrel - 1]
     let existing = child_of(p, parent, last)
     if existing >= 0
-        return Err(fault_duplicate(p, key_at, abs, existing))
+        return Err(fault_duplicate(p, key_at, joined(p.header, rel), existing))
     let is_table = tomlnode.type_of(v) == TypeTable
-    if is_table or tomlnode.type_of(v) == TypeArray
-        set_flag(var p, abs, flag_frozen(), true)
     let leaf = new_node(var p, kind_value(), v, key_at)
-    add_child(var p, parent, last, leaf)
-    if not p.header_in_array and not through_array(p, abs)
+    if is_table or tomlnode.type_of(v) == TypeArray
+        mark(var p, leaf, flag_frozen())
+    add_child(var p, parent, last, leaf, key_at)!
+    if p.spans and not p.header_in_array
         list.push(p.pairs, PairSpan {
             segs: abs, section: p.section, key_start: key_at,
             value_start: value_start, value_end: value_end, is_table: is_table })
     Ok(())
 
+// The bytes of a path as `max_key_bytes` counts them: each segment, and
+// one for each dot between two.
+fn key_bytes(segs: [Str]) -> Int
+    var n = 0
+    for seg in segs
+        n = n + str.len(seg)
+    n + list.len(segs) - 1
+
+// Refuse a path deeper than `max_depth` or longer than `max_key_bytes`.
+fn within_path(p: Parser, at: Int, segs: Int, bytes: Int) -> Result<Unit, TomlError>
+    if segs > p.limits.max_depth
+        let (l, c) = pos_of(p, at)
+        return Err(TooDeep(l, c, p.limits.max_depth))
+    if bytes > p.limits.max_key_bytes
+        let (l, c) = pos_of(p, at)
+        return Err(TooLarge(l, c, "length of a key in bytes", p.limits.max_key_bytes))
+    Ok(())
+
 // A key: one or more simple keys joined by dots, with blanks around
-// the dots.
+// the dots.  A key of more segments than `max_depth` is refused as it
+// is read.
 fn parse_key(var p: Parser) -> Result<[Str], TomlError>
+    let start = p.pos
     var segs: [Str] = []
     loop
         skip_blank(var p)
         list.push(segs, simple_key(var p)!)
+        if list.len(segs) > p.limits.max_depth
+            let (l, c) = pos_of(p, start)
+            return Err(TooDeep(l, c, p.limits.max_depth))
         skip_blank(var p)
         if byte(p) != '.'
             return Ok(segs)
@@ -567,10 +650,16 @@ fn starts_triple(p: Parser, q: Int) -> Bool
 
 // ── Values ────────────────────────────────────────────────────────────
 
-// One value.  `path` is where it will sit, for the spans of an inline
-// table; `in_array` says that no dotted path can name it.
-fn parse_value(var p: Parser, depth: Int, path: [Str],
+// One value, counted against `max_nodes`.  `path` is where it will sit,
+// for the spans and the errors of an inline table; `level` and `bytes`
+// are the segments and the bytes of that path, which an inline table's
+// keys add to; `in_array` says that no dotted path can name it.  The
+// segments of a header and of a dotted key below it count against
+// `max_depth` together; an inline table counts as one level of nesting,
+// and the dotted keys inside it count on their own.
+fn parse_value(var p: Parser, depth: Int, path: [Str], level: Int, bytes: Int,
                in_array: Bool) -> Result<TomlValue, TomlError>
+    count_node(var p, p.pos)!
     let b = byte(p)
     if b == '"'
         if starts_triple(p, '"')
@@ -583,7 +672,7 @@ fn parse_value(var p: Parser, depth: Int, path: [Str],
     if b == '['
         return array_value(var p, depth)
     if b == '{'
-        return inline_table(var p, depth, path, in_array)
+        return inline_table(var p, depth, path, level, bytes, in_array)
     if b == 't' or b == 'f'
         return boolean(var p)
     if b >= '0' and b <= '9' or b == '+' or b == '-' or b == 'i' or b == 'n'
@@ -617,7 +706,7 @@ fn scalar(var p: Parser) -> Result<TomlValue, TomlError>
     if is_date(tok) and str.len(tok) == 10 and byte(p) == ' ' and ascii.is_digit(byte_at(p, p.pos + 1)) and ascii.is_digit(byte_at(p, p.pos + 2)) and byte_at(p, p.pos + 3) == ':'
         p.pos = p.pos + 1
         tok = tok + " " + token(var p)
-    let (l, c) = line_col(p.text, start)
+    let (l, c) = pos_of(p, start)
     if tok == "inf" or tok == "+inf"
         return Ok(TomlFloat(1.0 / 0.0))
     if tok == "-inf"
@@ -647,9 +736,9 @@ fn digits_at(s: Str, from: Int, count: Int) -> Bool
 // comments allowed between them and a comma allowed after the last.
 fn array_value(var p: Parser, depth: Int) -> Result<TomlValue, TomlError>
     let open = p.pos
-    if depth + 1 > p.max_depth
-        let (l, c) = line_col(p.text, open)
-        return Err(TooDeep(l, c, p.max_depth))
+    if depth + 1 > p.limits.max_depth
+        let (l, c) = pos_of(p, open)
+        return Err(TooDeep(l, c, p.limits.max_depth))
     p.pos = p.pos + 1
     var items: [TomlValue] = []
     let none: [Str] = []
@@ -660,7 +749,10 @@ fn array_value(var p: Parser, depth: Int) -> Result<TomlValue, TomlError>
         if byte(p) == ']'
             p.pos = p.pos + 1
             return Ok(TomlArray(items))
-        list.push(items, parse_value(var p, depth + 1, none, true)!)
+        if list.len(items) >= p.limits.max_items
+            let (l, c) = pos_of(p, p.pos)
+            return Err(TooLarge(l, c, "number of items in one array or table", p.limits.max_items))
+        list.push(items, parse_value(var p, depth + 1, none, 0, 0, true)!)
         skip_space(var p)!
         let b = byte(p)
         if b == ','
@@ -676,19 +768,19 @@ fn array_value(var p: Parser, depth: Int) -> Result<TomlValue, TomlError>
 // `{ key = value, … }` on one line, with no comma after the last pair.
 // Its keys go into a table of their own in the store, which nothing
 // outside the braces may extend.
-fn inline_table(var p: Parser, depth: Int, path: [Str],
+fn inline_table(var p: Parser, depth: Int, path: [Str], level: Int, bytes: Int,
                 in_array: Bool) -> Result<TomlValue, TomlError>
     let open = p.pos
-    if depth + 1 > p.max_depth
-        let (l, c) = line_col(p.text, open)
-        return Err(TooDeep(l, c, p.max_depth))
+    if depth + 1 > p.limits.max_depth
+        let (l, c) = pos_of(p, open)
+        return Err(TooDeep(l, c, p.limits.max_depth))
     p.pos = p.pos + 1
     let node = new_node(var p, kind_table(), tomlnode.empty_table(), open)
     skip_blank(var p)
-    var count = 0
     if byte(p) == '}'
         p.pos = p.pos + 1
-        list.push(p.inlines, InlineSpan { segs: path, open: open, close: p.pos - 1, empty: true })
+        if p.spans
+            list.push(p.inlines, InlineSpan { segs: path, open: open, close: p.pos - 1, empty: true })
         return Ok(build(p, node))
     loop
         skip_blank(var p)
@@ -696,19 +788,21 @@ fn inline_table(var p: Parser, depth: Int, path: [Str],
             return Err(fault_inline(p, open))
         let key_at = p.pos
         let rel = parse_key(var p)!
+        let inner_level = level + list.len(rel)
+        let inner_bytes = bytes + key_bytes(rel) + (if level > 0 then 1 else 0)
+        within_path(p, key_at, list.len(rel), inner_bytes)!
         skip_blank(var p)
         if byte(p) != '='
             return Err(fault_key(p, key_at))
         p.pos = p.pos + 1
         skip_blank(var p)
-        var abs = path[:]
-        for seg in rel
-            list.push(abs, seg)
+        var abs: [Str] = []
+        if p.spans or byte(p) == '{'
+            abs = joined(path, rel)
         let value_start = p.pos
-        let v = parse_value(var p, depth + 1, abs, in_array)!
+        let v = parse_value(var p, depth + 1, abs, inner_level, inner_bytes, in_array)!
         inline_insert(var p, node, rel, v, key_at, path)!
-        count = count + 1
-        if not in_array
+        if p.spans and not in_array
             list.push(p.pairs, PairSpan {
                 segs: abs, section: 0 - 1, key_start: key_at,
                 value_start: value_start, value_end: p.pos,
@@ -717,7 +811,8 @@ fn inline_table(var p: Parser, depth: Int, path: [Str],
         let b = byte(p)
         if b == '}'
             p.pos = p.pos + 1
-            list.push(p.inlines, InlineSpan { segs: path, open: open, close: p.pos - 1, empty: false })
+            if p.spans
+                list.push(p.inlines, InlineSpan { segs: path, open: open, close: p.pos - 1, empty: false })
             return Ok(build(p, node))
         if b == ','
             p.pos = p.pos + 1
@@ -738,16 +833,15 @@ fn inline_insert(var p: Parser, node: Int, rel: [Str], v: TomlValue, at: Int,
     for i in 0..n - 1
         var c = child_of(p, cur, rel[i])
         if c < 0
-            c = new_node(var p, kind_table(), tomlnode.empty_table(), at)
-            add_child(var p, cur, rel[i], c)
+            c = new_table(var p, kind_table(), at)!
+            add_child(var p, cur, rel[i], c, at)!
         else if p.kind[c] == kind_value()
             return Err(fault_duplicate(p, at, joined(path, rel[0:i + 1]), c))
         cur = c
     let existing = child_of(p, cur, rel[n - 1])
     if existing >= 0
         return Err(fault_duplicate(p, at, joined(path, rel), existing))
-    add_child(var p, cur, rel[n - 1], new_node(var p, kind_value(), v, at))
-    Ok(())
+    add_child(var p, cur, rel[n - 1], new_node(var p, kind_value(), v, at), at)
 
 fn joined(a: [Str], b: [Str]) -> [Str]
     var out = a[:]
@@ -757,22 +851,32 @@ fn joined(a: [Str], b: [Str]) -> [Str]
 
 // ── Strings ───────────────────────────────────────────────────────────
 
+// Refuse a string that has run past `max_str_bytes` of the document
+// from its opening delimiter.
+fn within_string(p: Parser, open: Int) -> Result<Unit, TomlError>
+    if p.pos - open > p.limits.max_str_bytes
+        let (l, c) = pos_of(p, open)
+        return Err(TooLarge(l, c, "length of a string in bytes", p.limits.max_str_bytes))
+    Ok(())
+
 // `"…"` on one line, with its escapes applied.
 fn basic_string(var p: Parser) -> Result<Str, TomlError>
     let open = p.pos
     p.pos = p.pos + 1
-    var out = ""
+    var out: [Str] = []
     var start = p.pos
     loop
         if p.pos >= p.n
             return Err(fault_unterminated(p, open))
+        within_string(p, open)!
         let b = byte(p)
         if b == '"'
-            out = out + str.slice(p.text, start, p.pos)
+            list.push(out, str.slice(p.text, start, p.pos))
             p.pos = p.pos + 1
-            return Ok(out)
+            return Ok(str.join(out, ""))
         if b == '\\'
-            out = out + str.slice(p.text, start, p.pos) + escape(var p)!
+            list.push(out, str.slice(p.text, start, p.pos))
+            list.push(out, escape(var p)!)
             start = p.pos
         else if b == '\n' or at_line_end(p)
             return Err(fault_unterminated(p, open))
@@ -789,6 +893,7 @@ fn literal_string(var p: Parser) -> Result<Str, TomlError>
     loop
         if p.pos >= p.n
             return Err(fault_unterminated(p, open))
+        within_string(p, open)!
         let b = byte(p)
         if b == '\''
             p.pos = p.pos + 1
@@ -807,23 +912,24 @@ fn multiline_basic(var p: Parser) -> Result<Str, TomlError>
     let open = p.pos
     p.pos = p.pos + 3
     skip_first_newline(var p)
-    var out = ""
+    var out: [Str] = []
     var start = p.pos
     loop
         if p.pos >= p.n
             return Err(fault_unterminated(p, open))
+        within_string(p, open)!
         let b = byte(p)
         if b == '"' and starts_triple(p, '"')
             let extra = closing_quotes(p, '"')
-            out = out + str.slice(p.text, start, p.pos + extra)
+            list.push(out, str.slice(p.text, start, p.pos + extra))
             p.pos = p.pos + extra + 3
-            return Ok(out)
+            return Ok(str.join(out, ""))
         if b == '\\'
-            out = out + str.slice(p.text, start, p.pos)
+            list.push(out, str.slice(p.text, start, p.pos))
             if line_continues(p)
                 trim_continuation(var p)!
             else
-                out = out + escape(var p)!
+                list.push(out, escape(var p)!)
             start = p.pos
         else if b == '\n' or at_line_end(p)
             newline(var p)!
@@ -841,6 +947,7 @@ fn multiline_literal(var p: Parser) -> Result<Str, TomlError>
     loop
         if p.pos >= p.n
             return Err(fault_unterminated(p, open))
+        within_string(p, open)!
         let b = byte(p)
         if b == '\'' and starts_triple(p, '\'')
             let extra = closing_quotes(p, '\'')
@@ -922,14 +1029,14 @@ fn escape(var p: Parser) -> Result<Str, TomlError>
             width = 8
         let hex = str.slice(p.text, at + 2, at + 2 + width)
         let v = hex_value(hex)
-        let (l, col) = line_col(p.text, at)
+        let (l, col) = pos_of(p, at)
         if str.len(hex) != width or v < 0
             return Err(BadEscape(l, col, str.slice(p.text, at, math.min(at + 2 + width, p.n))))
         p.pos = at + 2 + width
         if v >= 55296 and v <= 57343 or v > 1114111
             return Err(BadUnicodeEscape(l, col, v))
         return Ok(str.from_char(v))
-    let (l, col) = line_col(p.text, at)
+    let (l, col) = pos_of(p, at)
     Err(BadEscape(l, col, str.slice(p.text, at, math.min(at + 2, p.n))))
 
 // The value of a run of hexadecimal digits, or -1.
@@ -1115,7 +1222,23 @@ fn int_of(s: Str, from: Int, count: Int) -> Int
 
 // ── Positions and faults ──────────────────────────────────────────────
 
-// The 1-based line and byte column of an offset.
+// The 1-based line and byte column of an offset, found in the parser's
+// table of line starts.
+fn pos_of(p: Parser, off: Int) -> (Int, Int)
+    var lo = 0
+    var hi = list.len(p.starts) - 1
+    for _ in 0..64
+        if lo >= hi
+            break
+        let mid = (lo + hi + 1) / 2
+        if p.starts[mid] <= off
+            lo = mid
+        else
+            hi = mid - 1
+    (lo + 1, off - p.starts[lo] + 1)
+
+// The 1-based line and byte column of an offset, counted from the start
+// of the text, for a position asked for once.
 fn line_col(text: Str, off: Int) -> (Int, Int)
     var line = 1
     var start = 0
@@ -1126,31 +1249,31 @@ fn line_col(text: Str, off: Int) -> (Int, Int)
     (line, off - start + 1)
 
 fn fault_byte(p: Parser, at: Int) -> TomlError
-    let (l, c) = line_col(p.text, at)
+    let (l, c) = pos_of(p, at)
     UnexpectedByte(l, c, byte_at(p, at))
 
 fn fault_unterminated(p: Parser, at: Int) -> TomlError
-    let (l, c) = line_col(p.text, at)
+    let (l, c) = pos_of(p, at)
     UnterminatedString(l, c)
 
 fn fault_inline(p: Parser, at: Int) -> TomlError
-    let (l, c) = line_col(p.text, at)
+    let (l, c) = pos_of(p, at)
     UnterminatedInline(l, c)
 
 fn fault_header(p: Parser, at: Int, why: Str) -> TomlError
-    let (l, c) = line_col(p.text, at)
+    let (l, c) = pos_of(p, at)
     BadTableHeader(l, c, why)
 
 // A value position holding something else: the word there, up to the
 // next blank, comma, bracket or line ending.
 fn fault_value(p: Parser, at: Int) -> TomlError
-    let (l, c) = line_col(p.text, at)
+    let (l, c) = pos_of(p, at)
     BadValue(l, c, word_at(p, at))
 
 // A key that is not one: the text from its start to the next blank or
 // `=`.
 fn fault_key(p: Parser, at: Int) -> TomlError
-    let (l, c) = line_col(p.text, at)
+    let (l, c) = pos_of(p, at)
     BadKey(l, c, word_at(p, at))
 
 fn word_at(p: Parser, at: Int) -> Str
@@ -1165,25 +1288,23 @@ fn word_at(p: Parser, at: Int) -> Str
     str.slice(p.text, at, end)
 
 fn fault_duplicate(p: Parser, at: Int, segs: [Str], node: Int) -> TomlError
-    let (l, c) = line_col(p.text, at)
+    let (l, c) = pos_of(p, at)
     var first = 0 - 1
     if node >= 0
-        first = line_col(p.text, p.def_at[node]).0
+        first = pos_of(p, p.def_at[node]).0
     DuplicateKey(l, c, path_text(segs), first)
 
 fn fault_kind(p: Parser, at: Int, segs: [Str]) -> TomlError
-    let (l, c) = line_col(p.text, at)
+    let (l, c) = pos_of(p, at)
     TableKindMismatch(l, c, path_text(segs))
 
 // A path written the way a document writes it: bare segments where the
 // bare-key grammar allows, quoted ones where it does not.
 fn path_text(segs: [Str]) -> Str
-    var out = ""
-    for i in 0..list.len(segs)
-        if i > 0
-            out = out + "."
-        out = out + key_text(segs[i])
-    out
+    var parts: [Str] = []
+    for seg in segs
+        list.push(parts, key_text(seg))
+    str.join(parts, ".")
 
 // A key as a document spells it: bare when every byte is a bare-key
 // byte, a basic string otherwise.
@@ -1201,16 +1322,19 @@ fn key_text(key: Str) -> Str
 // A basic string: quotes around the text, with a backslash before `"`
 // and `\`, and the escapes TOML defines for control characters.
 fn basic_quoted(s: Str) -> Str
-    var out = "\""
+    var out: [Str] = ["\""]
     var start = 0
     let n = str.len(s)
     for i in 0..n
         let b = str.byte_at_or(s, i, 0)
         let esc = escape_for(b)
         if esc != ""
-            out = out + str.slice(s, start, i) + esc
+            list.push(out, str.slice(s, start, i))
+            list.push(out, esc)
             start = i + 1
-    out + str.slice(s, start, n) + "\""
+    list.push(out, str.slice(s, start, n))
+    list.push(out, "\"")
+    str.join(out, "")
 
 fn escape_for(b: Int) -> Str
     if b == '"'

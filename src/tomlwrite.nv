@@ -111,10 +111,11 @@ pub fn compact() -> TomlStyle
 pub fn to_string(v: TomlValue, style: TomlStyle) -> Result<Str, TomlError>
     if let Some(e) = check(v)
         return Err(e)
-    var out = ""
+    var out: [Str] = []
     if let TomlTable(pairs) = v
-        out = body(pairs, [], style, "")
-    Ok(out + "\n")
+        body(pairs, [], style, var out)
+    list.push(out, "\n")
+    Ok(str.join(out, ""))
 
 // Render a document as bytes.
 //
@@ -200,11 +201,11 @@ pub fn check(v: TomlValue) -> ?TomlError
         return Some(WrongType("", "table", tomlnode.type_name(v)))
     duplicate_in(v, [])
 
-// The lines of a table's body, without the final line ending.  `path`
-// is the table's own path and `out` the text written so far, which
-// says whether a header needs a blank line before it.
-fn body(pairs: [TomlPair], path: [Str], style: TomlStyle, out: Str) -> Str
-    var text = out
+// The lines of a table's body, without the final line ending, added to
+// the pieces of text in `out`.  `path` is the table's own path, and
+// whether `out` holds anything says whether a header needs a blank line
+// before it.
+fn body(pairs: [TomlPair], path: [Str], style: TomlStyle, var out: [Str])
     let n = list.len(pairs)
     var split = n
     for _ in 0..n
@@ -213,29 +214,28 @@ fn body(pairs: [TomlPair], path: [Str], style: TomlStyle, out: Str) -> Str
         split = split - 1
     let pad = str.repeat(" ", style.indent * list.len(path))
     for k in 0..split
-        text = line_after(text, pad + pair_line(pairs[k], style, pad))
+        line_after(var out, pad + pair_line(pairs[k], style, pad))
     for k in split..n
         var here = path[:]
         list.push(here, pairs[k].key)
-        text = section(pairs[k].value, here, style, text)
-    text
+        section(pairs[k].value, here, style, var out)
 
 // A header, or the headers of an array of tables, and what is under
 // them.  `v` is a table or an array of tables.  A table holding only
 // tables needs no header of its own.
-fn section(v: TomlValue, path: [Str], style: TomlStyle, out: Str) -> Str
-    var text = out
+fn section(v: TomlValue, path: [Str], style: TomlStyle, var out: [Str])
     let pad = str.repeat(" ", style.indent * (list.len(path) - 1))
     if let TomlTable(pairs) = v
         if has_plain(pairs, style) or list.len(pairs) == 0
-            text = header_line(text, pad + "[" + tomlparse.path_text(path) + "]", style)
-        return body(pairs, path, style, text)
+            header_line(var out, pad + "[" + tomlparse.path_text(path) + "]", style)
+        body(pairs, path, style, var out)
+        return
     if let TomlArray(items) = v
+        let head = pad + "[[" + tomlparse.path_text(path) + "]]"
         for item in items
-            text = header_line(text, pad + "[[" + tomlparse.path_text(path) + "]]", style)
+            header_line(var out, head, style)
             if let TomlTable(pairs) = item
-                text = body(pairs, path, style, text)
-    text
+                body(pairs, path, style, var out)
 
 // Whether a table has a key that is written as `key = value` rather
 // than as a header of its own.
@@ -262,19 +262,18 @@ fn is_array_of_tables(v: TomlValue) -> Bool
         return true
     false
 
-fn line_after(text: Str, line: Str) -> Str
-    if text == ""
-        return line
-    text + "\n" + line
+// A line, after a line ending when something was written before it.
+fn line_after(var out: [Str], line: Str)
+    if list.len(out) > 0
+        list.push(out, "\n")
+    list.push(out, line)
 
 // A header line, after a blank line when the style asks for one and
 // something was written before it.
-fn header_line(text: Str, line: Str, style: TomlStyle) -> Str
-    if text == ""
-        return line
-    if style.blank_before_table
-        return text + "\n\n" + line
-    text + "\n" + line
+fn header_line(var out: [Str], line: Str, style: TomlStyle)
+    if list.len(out) > 0
+        list.push(out, (if style.blank_before_table then "\n\n" else "\n"))
+    list.push(out, line)
 
 // `key = value`, with a long array wrapped one item per line.
 fn pair_line(pr: TomlPair, style: TomlStyle, pad: Str) -> Str
@@ -283,10 +282,11 @@ fn pair_line(pr: TomlPair, style: TomlStyle, pad: Str) -> Str
     if let TomlArray(items) = pr.value
         let fits = style.array_width == 0 or str.len(pad) + str.len(prefix) + str.len(one) <= style.array_width
         if not fits and list.len(items) > 0
-            var lines = prefix + "["
+            var lines: [Str] = [prefix + "["]
             for x in items
-                lines = lines + "\n" + pad + "    " + value_to_string(x) + ","
-            return lines + "\n" + pad + "]"
+                list.push(lines, pad + "    " + value_to_string(x) + ",")
+            list.push(lines, pad + "]")
+            return str.join(lines, "\n")
     prefix + one
 
 // `{ key = value, … }`, or `{}`.
@@ -315,17 +315,24 @@ fn float_text(f: Float) -> Str
     t + ".0"
 
 // The first key defined twice in any table under `v`, or `None`.
+// Whether a value can hold a table: a table, or an array.
+fn holds_tables(v: TomlValue) -> Bool
+    let t = tomlnode.type_of(v)
+    t == TypeTable or t == TypeArray
+
 fn duplicate_in(v: TomlValue, path: [Str]) -> ?TomlError
     match v
         TomlTable(pairs) =>
-            for i in 0..list.len(pairs)
-                var here = path[:]
-                list.push(here, pairs[i].key)
-                for j in 0..i
-                    if pairs[j].key == pairs[i].key
+            var seen: HashMap<Str, Int> = HashMap.new()
+            for pr in pairs
+                if seen.has(pr.key) or holds_tables(pr.value)
+                    var here = path[:]
+                    list.push(here, pr.key)
+                    if seen.has(pr.key)
                         return Some(DuplicateKey(0 - 1, 0 - 1, tomlparse.path_text(here), 0 - 1))
-                if let Some(e) = duplicate_in(pairs[i].value, here)
-                    return Some(e)
+                    if let Some(e) = duplicate_in(pr.value, here)
+                        return Some(e)
+                seen.set(pr.key, 1)
             None
         TomlArray(items) =>
             for x in items

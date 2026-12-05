@@ -5,6 +5,39 @@ All notable changes to toml-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.2.0 — 2026-12-05
+
+### Added
+
+- `TomlLimits`, in the new module `tomllimits`, bounds a read: nesting
+  and the segments of a key or table path (`max_depth`, 64), a key path
+  in bytes (`max_key_bytes`, 4096), one string (`max_str_bytes`,
+  16 MiB), one array or table (`max_items`, 1048576), the values of the
+  document (`max_nodes`, 4194304) and its size (`max_total_bytes`,
+  64 MiB).  Every member has a default, so `TomlLimits {}` is the
+  defaults.
+- `tomlread.parse_with`, `parse_bytes_with`, `read_all_with` and
+  `tomledit.parse_with` take a `TomlLimits`.  `tomledit` keeps the
+  limits with the document and applies them to every edit.
+- `TooLarge(line, col, what, limit)` is the error for a quantity past
+  its limit.
+- `docs/security.md` lists each entry that reads text, its checks, and
+  the assessment of this release.
+
+### Changed
+
+- A read takes time in proportion to the document.  The table a key or
+  a header names is found in one step, the position of a value is found
+  by a search over the line starts, `tomledit` indexes a document's
+  paths once, and `tomlwrite` checks for a key written twice with one
+  lookup per key.
+- A key or a table path of more than `max_depth` segments is `TooDeep`,
+  and the other limits are `TooLarge`.  A document within the defaults
+  reads as before; this is the reason for the minor version.
+- `read_all` stops reading once the stream passes `max_total_bytes`.
+- `parse_with_depth` and `read_all_with_depth` are `parse_with` and
+  `read_all_with` with only the depth changed.
+
 ## 0.1.5 — 2026-12-02
 
 `tomlparse` writes the digits of a control character's `\u00XX` escape with `ascii.hex_digit` and clips an error's text with `math.min`; the private `hex_digit` and `math_min` are gone. No signature and no answer changed.

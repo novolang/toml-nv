@@ -105,6 +105,7 @@ editor's error list parses.
 | `tomlwrite` | Rendering a value tree, in two styles, with the key quoting and the value spelling exposed on their own. |
 | `tomledit` | The editing document: parse, change one value, add or read a comment, ask where a key is, and render. |
 | `tomlerror` | Every way a document can be refused, each with the line and the column, and the rendering of one. |
+| `tomllimits` | `TomlLimits`: the bounds a read keeps to, each with a default. |
 
 ## How to choose an entry point
 
@@ -170,11 +171,16 @@ that edits a file a person maintains.
 11. **An inline table may not span a newline.** The specification
     forbids it outright, and `UnterminatedInline` is its own arm
     because people are surprised by that rule often enough.
-12. **A parse is bounded by a nesting depth.** A recursive parser
-    handed `[[[[[[…` refuses at a named depth with `TooDeep` rather
-    than overflowing a stack. `tomlread.default_depth` is what `parse`
-    uses and `parse_with_depth` is how an embedded caller chooses its
-    own.
+12. **A read is bounded, and takes time in proportion to the
+    document.** `TomlLimits` names the bounds and their defaults:
+    nesting and key segments 64, a key path 4096 bytes, a string
+    16 MiB, one array or table 1048576 entries, the document 4194304
+    values and 64 MiB. Past one, the read stops with `TooDeep` or
+    `TooLarge`, which names the quantity, the limit, the line and the
+    column. `parse` and `tomledit.parse` use the defaults, and
+    `parse_with`, `parse_bytes_with`, `read_all_with` and
+    `tomledit.parse_with` take others. `docs/security.md` lists every
+    entry, its checks and the assessment.
 13. **The position in a fault is where the mistake is, not where it was
     noticed.** `UnterminatedString` reports the opening delimiter.
     `DuplicateKey` reports both the second definition and the line of
@@ -255,6 +261,9 @@ novo test tests/tomledit_tests.nv     # what an edit changes and what it leaves 
 novo test tests/tomlwrite_tests.nv    # the shapes the canonical writer produces
 novo test tests/edges_tests.nv        # every refusal's message, and the edges
 novo test tests/vectors_tests.nv      # the 709 TOML 1.0.0 documents of toml-test
+novo test tests/limits_tests.nv       # every limit at its value and one past, malformed input
+novo test tests/growth_tests.nv       # time in proportion to the document, for each kind of item
+novo test tests/mutation_tests.nv     # 3000 documents changed at random, from a fixed seed
 bash tests/toml_test.sh [checkout]    # toml-test against its own JSON, and tomllib
 bash tests/coverage.sh                # line coverage over src/, merged across suites
 ```

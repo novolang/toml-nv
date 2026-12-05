@@ -1,0 +1,236 @@
+// limits_tests.nv — every `TomlLimits` member at its value and one
+// past it, and documents that are cut short, malformed or out of range,
+// each answered with an error value.
+//
+//     novo test tests/limits_tests.nv
+
+use std.test
+use std.str
+use std.bytes
+use tomlread
+use tomledit
+use tomllimits
+use tomlerror
+use tomlnode
+use tomlkeys
+
+fn reads(r: Result<TomlValue, TomlError>) -> Bool
+    match r
+        Ok(_)  => true
+        Err(_) => false
+
+// The quantity a `TooLarge` names, or "" for any other answer.
+fn too_large(r: Result<TomlValue, TomlError>) -> Str
+    match r
+        Err(TooLarge(_, _, what, _)) => what
+        _                            => ""
+
+// The limit a `TooDeep` names, or -1 for any other answer.
+fn too_deep(r: Result<TomlValue, TomlError>) -> Int
+    match r
+        Err(TooDeep(_, _, limit)) => limit
+        _                         => 0 - 1
+
+// Whether a read answered an error that is not about a limit.
+fn refused(r: Result<TomlValue, TomlError>) -> Bool
+    match r
+        Ok(_)                     => false
+        Err(TooLarge(_, _, _, _)) => false
+        Err(TooDeep(_, _, _))     => false
+        Err(_)                    => true
+
+// `n` copies of `s`.
+fn times(s: Str, n: Int) -> Str
+    let b = str.builder_new()
+    for _ in 0..n
+        str.builder_append(b, s)
+    let out = str.builder_to_str(b)
+    str.builder_drop(b)
+    out
+
+@test
+fn test_the_defaults_are_the_documented_values() [io]
+    let d = TomlLimits {  }
+    test.assert(d.max_depth == 64)
+    test.assert(d.max_key_bytes == 4096)
+    test.assert(d.max_str_bytes == 16777216)
+    test.assert(d.max_items == 1048576)
+    test.assert(d.max_nodes == 4194304)
+    test.assert(d.max_total_bytes == 67108864)
+    test.assert(tomllimits.with_depth(3).max_depth == 3)
+    test.assert(tomllimits.with_depth(3).max_items == 1048576)
+
+@test
+fn test_the_depth_counts_values_and_table_paths() [io]
+    let lim = TomlLimits { max_depth: 3 }
+    test.case("arrays at the limit and past it")
+    test.assert(reads(tomlread.parse_with("a = [[[1]]]\n", lim)))
+    test.assert(too_deep(tomlread.parse_with("a = [[[[1]]]]\n", lim)) == 3)
+    test.case("a header at the limit and past it")
+    test.assert(reads(tomlread.parse_with("[a.b.c]\n", lim)))
+    test.assert(too_deep(tomlread.parse_with("[a.b.c.d]\n", lim)) == 3)
+    test.assert(too_deep(tomlread.parse_with("[[a.b.c.d]]\n", lim)) == 3)
+    test.case("a dotted key counts with its header")
+    test.assert(reads(tomlread.parse_with("[a]\nb.c = 1\n", lim)))
+    test.assert(too_deep(tomlread.parse_with("[a]\nb.c.d = 1\n", lim)) == 3)
+    test.case("a dotted key inside an inline table counts on its own")
+    test.assert(reads(tomlread.parse_with("a = { b.c.d = 1 }\n", lim)))
+    test.assert(too_deep(tomlread.parse_with("a = { b.c.d.e = 1 }\n", lim)) == 3)
+    test.case("the default refuses a key of many segments as it reads it")
+    test.assert(too_deep(tomlread.parse(times("k.", 50000) + "k = 1\n")) == 64)
+    test.assert(too_deep(tomlread.parse("[" + times("k.", 50000) + "k]\n")) == 64)
+    test.case("a key path given to the lookups is bounded too")
+    match tomlkeys.find(TomlTable([]), times("k.", 50000) + "k")
+        Some(_) => test.fail("there is no such key")
+        None    => test.assert(true)
+
+@test
+fn test_a_key_path_is_bounded_in_bytes() [io]
+    let lim = TomlLimits { max_key_bytes: 8 }
+    test.case("a key of eight bytes, and one of nine")
+    test.assert(reads(tomlread.parse_with("abcdefgh = 1\n", lim)))
+    test.assert(too_large(tomlread.parse_with("abcdefghi = 1\n", lim)) == "length of a key in bytes")
+    test.case("the header and the dot count")
+    test.assert(reads(tomlread.parse_with("[abc]\nd.ef = 1\n", lim)))
+    test.assert(too_large(tomlread.parse_with("[abc]\nd.efg = 1\n", lim)) == "length of a key in bytes")
+    test.case("an inline table's keys count from the root")
+    test.assert(too_large(tomlread.parse_with("abc = { defgh = 1 }\n", lim)) == "length of a key in bytes")
+    test.case("a quoted key counts its content")
+    test.assert(too_large(tomlread.parse_with("\"" + times("x", 9) + "\" = 1\n", lim)) == "length of a key in bytes")
+
+@test
+fn test_a_string_is_bounded_in_bytes() [io]
+    let lim = TomlLimits { max_str_bytes: 6 }
+    test.case("each of the four spellings, at the limit and past it")
+    test.assert(reads(tomlread.parse_with("s = \"abcde\"\n", lim)))
+    test.assert(too_large(tomlread.parse_with("s = \"abcdef\"\n", lim)) == "length of a string in bytes")
+    test.assert(reads(tomlread.parse_with("s = 'abcde'\n", lim)))
+    test.assert(too_large(tomlread.parse_with("s = 'abcdef'\n", lim)) == "length of a string in bytes")
+    test.assert(too_large(tomlread.parse_with("s = \"\"\"abcdefgh\"\"\"\n", lim)) == "length of a string in bytes")
+    test.assert(too_large(tomlread.parse_with("s = '''abcdefgh'''\n", lim)) == "length of a string in bytes")
+    test.case("a string that is never closed stops at the limit")
+    test.assert(too_large(tomlread.parse_with("s = \"" + times("a", 100) + "\n", lim)) == "length of a string in bytes")
+
+@test
+fn test_a_container_is_bounded_in_items() [io]
+    let lim = TomlLimits { max_items: 3 }
+    test.case("an array")
+    test.assert(reads(tomlread.parse_with("a = [1, 2, 3]\n", lim)))
+    test.assert(too_large(tomlread.parse_with("a = [1, 2, 3, 4]\n", lim)) == "number of items in one array or table")
+    test.case("an inline table")
+    test.assert(reads(tomlread.parse_with("t = { a = 1, b = 2, c = 3 }\n", lim)))
+    test.assert(too_large(tomlread.parse_with("t = { a = 1, b = 2, c = 3, d = 4 }\n", lim)) == "number of items in one array or table")
+    test.case("a table's keys")
+    test.assert(reads(tomlread.parse_with("a = 1\nb = 2\nc = 3\n", lim)))
+    test.assert(too_large(tomlread.parse_with("a = 1\nb = 2\nc = 3\nd = 4\n", lim)) == "number of items in one array or table")
+    test.case("the tables of an array of tables")
+    test.assert(reads(tomlread.parse_with("[[t]]\n[[t]]\n[[t]]\n", lim)))
+    test.assert(too_large(tomlread.parse_with("[[t]]\n[[t]]\n[[t]]\n[[t]]\n", lim)) == "number of items in one array or table")
+    test.case("the position is where the reader met it")
+    match tomlread.parse_with("a = 1\nb = 2\nc = 3\nd = 4\n", lim)
+        Err(e) =>
+            test.assert(tomlerror.line_of(e) == 4)
+            test.assert(tomlerror.col_of(e) == 1)
+            test.assert(e.message() == "the number of items in one array or table passes the limit of 3")
+        Ok(_)  => test.fail("four keys pass a limit of three")
+
+@test
+fn test_the_document_is_bounded_in_values_and_bytes() [io]
+    test.case("values and tables together")
+    let few = TomlLimits { max_nodes: 4 }
+    test.assert(reads(tomlread.parse_with("a = [1, 2, 3]\n", few)))
+    test.assert(too_large(tomlread.parse_with("a = [1, 2, 3, 4]\n", few)) == "number of values in the document")
+    test.assert(too_large(tomlread.parse_with("[a]\n[b]\n[c]\n[d]\n[e]\n", few)) == "number of values in the document")
+    test.case("the size of the text, the bytes and a stream")
+    let small = TomlLimits { max_total_bytes: 6 }
+    test.assert(reads(tomlread.parse_with("a = 1\n", small)))
+    test.assert(too_large(tomlread.parse_with("ab = 1\n", small)) == "size of the document in bytes")
+    test.assert(reads(tomlread.parse_bytes_with(bytes.from_str("a = 1\n"), small)))
+    test.assert(too_large(tomlread.parse_bytes_with(bytes.from_str("ab = 1\n"), small)) == "size of the document in bytes")
+    test.assert(reads(tomlread.read_all_with(Buffer.from_str("a = 1\n"), small)))
+    test.assert(too_large(tomlread.read_all_with(Buffer.from_str(times("a = 1\n", 2000)), small)) == "size of the document in bytes")
+    test.case("a single value is held to the same limits")
+    match tomlread.parse_value("[1, 2, 3]")
+        Ok(_)  => test.assert(true)
+        Err(_) => test.fail("a short array reads")
+
+@test
+fn test_the_editing_document_keeps_its_limits() [io]
+    let lim = TomlLimits { max_items: 2 }
+    match tomledit.parse_with("a = 1\nb = 2\nc = 3\n", lim)
+        Ok(_)  => test.fail("three keys pass a limit of two")
+        Err(e) => test.assert(tomlerror.line_of(e) == 3)
+    match tomledit.parse_with("a = 1\nb = 2\n", lim)
+        Err(_) => test.fail("two keys are within a limit of two")
+        Ok(d)  =>
+            test.case("an edit that passes the limit is refused")
+            match tomledit.set(d, "c", TomlInt(3))
+                Ok(_)  => test.fail("a third key passes the limit the document was read with")
+                Err(e) => test.assert(tomlerror.line_of(e) > 0)
+            test.case("an edit within it is made")
+            match tomledit.set(d, "b", TomlInt(5))
+                Ok(d2) => test.assert(tomledit.to_string(d2) == "a = 1\nb = 5\n")
+                Err(_) => test.fail("changing a value adds no key")
+
+@test
+fn test_numbers_and_dates_out_of_range_are_errors() [io]
+    test.case("integers outside 64 bits, in every base")
+    test.assert(reads(tomlread.parse("a = 9223372036854775807\nb = -9223372036854775808\n")))
+    test.assert(refused(tomlread.parse("a = 9223372036854775808\n")))
+    test.assert(refused(tomlread.parse("a = -9223372036854775809\n")))
+    test.assert(refused(tomlread.parse("a = 0x8000000000000000\n")))
+    test.assert(refused(tomlread.parse("a = 0o1000000000000000000000\n")))
+    test.assert(refused(tomlread.parse("a = 0b" + times("1", 64) + "\n")))
+    test.assert(refused(tomlread.parse("a = " + times("9", 100000) + "\n")))
+    test.case("floats past the range are errors")
+    test.assert(refused(tomlread.parse("a = 1e400\n")))
+    test.assert(refused(tomlread.parse("a = -1e400\n")))
+    test.case("dates and times with fields out of range")
+    for bad in ["1979-13-01", "1979-00-10", "1979-02-30", "1979-05-32", "1979-05-27T24:00:00",
+                "1979-05-27T23:60:00", "1979-05-27T23:59:61", "1979-05-27T07:32:00+24:00",
+                "1979-05-27T07:32:00+00:60", "25:00:00", "0000-00-00", "9999-99-99T99:99:99Z"]
+        test.assert(not reads(tomlread.parse("d = " + bad + "\n")))
+    test.case("a fraction finer than a nanosecond is truncated, as TOML allows")
+    test.assert(reads(tomlread.parse("d = 07:32:00." + times("9", 5000) + "\n")))
+
+@test
+fn test_text_that_is_not_utf8_or_holds_a_zero_byte_is_an_error() [io]
+    test.case("bytes that are not UTF-8")
+    for b in [[0xFF], [0xC0, 0x80], [0xED, 0xA0, 0x80], [0xF4, 0x90, 0x80, 0x80], [0xE2, 0x82]]
+        var raw: [u8] = [0x61, 0x20, 0x3D, 0x20, 0x22]
+        for x in b
+            list.push(raw, x)
+        list.push(raw, 0x22)
+        list.push(raw, 0x0A)
+        test.assert(refused(tomlread.parse_bytes(bytes.from_byte_list(raw))))
+    test.case("a zero byte")
+    test.assert(refused(tomlread.parse_bytes(bytes.from_byte_list([0x61, 0x20, 0x3D, 0x20, 0x00, 0x0A]))))
+    test.assert(refused(tomlread.parse("a = \"" + str.from_char(1) + "\"\n")))
+
+@test
+fn test_a_document_cut_short_anywhere_is_an_error_or_a_shorter_document() [io]
+    let doc = "# head\n[a.b]\nk = \"v\\u00e9\" # c\nm = '''\nx'''\nn = \"\"\"\ny\\\n  z\"\"\"\n" +
+              "t = { p = [1, 2.5, {q = 1979-05-27T07:32:00Z}], r.s = true }\n[[c]]\nd = 0x1F\n"
+    for i in 0..str.len(doc) + 1
+        let cut = str.slice(doc, 0, i)
+        let r = tomlread.parse(cut)
+        test.assert(reads(r) or refused(r))
+        match tomledit.parse(cut)
+            Ok(d)  => test.assert(tomledit.to_string(d) == cut)
+            Err(_) => test.assert(true)
+    test.case("each opening that is never closed")
+    for open in ["s = \"abc", "s = 'abc", "s = \"\"\"abc", "s = '''abc", "a = [1, 2", "t = { a = 1",
+                 "[a.b", "[[a.b]", "a = \"\\u12", "a.\"b"]
+        test.assert(refused(tomlread.parse(open)))
+
+@test
+fn test_what_the_specification_refuses_is_refused() [io]
+    for bad in ["a = 1\na = 2\n", "[t]\n[t]\n", "[t]\nx = 1\n[t]\ny = 2\n", "a.b = 1\n[a.b]\n",
+                "[a]\nb.c = 1\n[a.b]\n", "a = {}\n[a]\n", "a = [1]\n[[a]]\n", "[[a]]\n[a]\n",
+                "[a]\n[[a]]\n", "a = { b = 1, b = 2 }\n", "a = { b.c = 1, b = 2 }\n",
+                "[a.b]\n[a]\nb = 1\n", "a = 1\na.b = 2\n", "a = {b = 1}\na.c = 2\n"]
+        test.assert(refused(tomlread.parse(bad)))
+    test.case("what it allows is read")
+    for good in ["[a.b]\n[a]\nc = 1\n", "[[a]]\nb.c = 1\n[[a]]\nb.c = 2\n", "[[a]]\n[a.b]\n[[a]]\n[a.b]\n",
+                 "[a]\nb.c = 1\nb.d = 2\n", "a.b.c = 1\na.b.d = 2\n"]
+        test.assert(reads(tomlread.parse(good)))

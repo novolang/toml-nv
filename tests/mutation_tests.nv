@@ -1,0 +1,127 @@
+// mutation_tests.nv — the readers on valid documents changed at random,
+// from a fixed seed, so a run is the same run every time.
+//
+//     novo test tests/mutation_tests.nv
+//
+// A change is one of: a byte replaced, a byte inserted, a byte removed,
+// a byte set to one that opens or closes a string, a table, an array or
+// an escape, a cut, or a run of bytes repeated.  Each document gets one
+// to four of them and is then read by every entry of the package.  What
+// the test requires is that every read answers, `Ok` or `Err`, with no
+// panic, and that no read takes longer than a second.  The documents
+// are read within limits of 8192 bytes and 2048 values, so a reader
+// that holds to its limits stays within a few megabytes; a reader that
+// grew past them, or ran on, would show here as a slow read.
+
+use std.test
+use std.str
+use std.bytes
+use std.time
+use tomlread
+use tomledit
+use tomllimits
+use tomlerror
+use tomlnode
+use tomlwrite
+
+// How many changed documents are read.
+fn rounds() -> Int
+    3000
+
+// The next value of a linear congruential generator, below 2^31.
+fn step(x: Int) -> Int
+    (x * 1103515245 + 12345) % 2147483648
+
+// A value below `n`, drawn from the state `x`.
+fn below(x: Int, n: Int) -> Int
+    if n <= 0
+        0
+    else
+        x / 65536 % n
+
+// Bytes that open or close a construct, or that are not UTF-8.
+fn sharp() -> [Int]
+    ['[', ']', '{', '}', '"', '\'', '\\', '.', '=', ',', '#', '\n', '\r', '\t', ' ', 'u', 'U',
+     '0', 'x', ':', '-', 'T', 'Z', 0, 255, 192, 237]
+
+fn samples() -> [Str]
+    ["# a configuration\ntitle = \"TOML \\u00e9 \\\"x\\\"\"\n[owner]\nname = 'Tom'\n" +
+     "dob = 1979-05-27T07:32:00-08:00\n[database]\nports = [ 8000, 8001, 8002 ]\n" +
+     "data = [ [\"delta\", \"phi\"], [3.14] ]\ntemp_targets = { cpu = 79.5, case = 72.0 }\n",
+     "[[fruits]]\nname = \"apple\"\n[fruits.physical]\ncolor = \"red\"\n[[fruits.varieties]]\n" +
+     "name = \"red delicious\"\n[[fruits]]\nname = \"banana\"\n",
+     "a.b.c = 1\na.b.d = 0x1F\n\"quoted.key\" = 1e10\nlit = '''\nmulti\nline'''\n" +
+     "basic = \"\"\"\none \\\n  two\"\"\"\nt = 07:32:00.999999\nd = 1979-05-27\ninf = -inf\n",
+     "x = { y = { z = [1, 2, { w = true }] }, v.u = false }\narr = [\n  1, # one\n  2,\n]\n"]
+
+// One random change to `doc`, and the generator state after it.
+fn mutate(doc: Str, seed: Int) -> (Str, Int)
+    var x = step(seed)
+    let op = below(x, 6)
+    x = step(x)
+    let n = str.len(doc)
+    let at = below(x, n + 1)
+    x = step(x)
+    let r = below(x, 256)
+    let s = sharp()
+    let one = str.from_byte(r)
+    let sharp_one = str.from_byte(s[below(x * 7 + 3, list.len(s))])
+    if op == 0 and at < n
+        return (str.slice(doc, 0, at) + one + str.slice(doc, at + 1, n), x)
+    if op == 1
+        return (str.slice(doc, 0, at) + one + str.slice(doc, at, n), x)
+    if op == 2 and at < n
+        return (str.slice(doc, 0, at) + str.slice(doc, at + 1, n), x)
+    if op == 3
+        return (str.slice(doc, 0, at) + sharp_one + str.slice(doc, at, n), x)
+    if op == 4
+        return (str.slice(doc, 0, at), x)
+    if op == 5 and n < 4096
+        let from = below(r * 65536, at + 1)
+        return (str.slice(doc, 0, at) + str.slice(doc, from, at) + str.slice(doc, at, n), x)
+    (doc, x)
+
+// One to four changes to `doc`.
+fn mutate_some(doc: Str, seed: Int) -> (Str, Int)
+    var x = step(seed)
+    let count = 1 + below(x, 4)
+    var out = doc
+    for _ in 0..count
+        let (d, y) = mutate(out, x)
+        out = d
+        x = y
+    (out, x)
+
+// Whether a result is an answer; both arms are.
+fn answered(r: Result<TomlValue, TomlError>) -> Bool
+    match r
+        Ok(v)  =>
+            // A tree that was read can be written, and the writer's own
+            // check answers too.
+            match tomlwrite.to_string(v, tomlwrite.standard())
+                Ok(_)  => true
+                Err(_) => true
+        Err(e) => str.len(tomlerror.render(e, "f")) > 0
+
+@test
+fn test_changed_documents_are_answered_within_the_limits() [io, time]
+    let lim = TomlLimits { max_total_bytes: 8192, max_nodes: 2048, max_depth: 32,
+                           max_str_bytes: 4096, max_key_bytes: 256, max_items: 512 }
+    let docs = samples()
+    var seed = 20261205
+    var slowest = 0
+    for i in 0..rounds()
+        let (text, next) = mutate_some(docs[i % list.len(docs)], seed)
+        seed = next
+        let t0 = time.ticks_us()
+        test.assert(answered(tomlread.parse_with(text, lim)))
+        test.assert(answered(tomlread.parse_bytes_with(bytes.from_str(text), lim)))
+        test.assert(answered(tomlread.parse_value(text)))
+        match tomledit.parse_with(text, lim)
+            Ok(d)  => test.assert(tomledit.to_string(d) == text)
+            Err(e) => test.assert(tomlerror.line_of(e) != 0)
+        let took = time.ticks_us() - t0
+        if took > slowest
+            slowest = took
+    println("  the slowest document took ${slowest} us")
+    test.assert(slowest < 1000000)

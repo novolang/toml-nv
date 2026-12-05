@@ -85,10 +85,16 @@ pub enum TomlError
     // followed by a line feed, a byte that is not UTF-8.  `byte` is its
     // value.
     UnexpectedByte(line: Int, col: Int, byte: Int)
-    // A value nested arrays and inline tables deeper than `limit`.  The
+    // A value nested arrays and inline tables deeper than `limit`, or a
+    // table's or a key's path has more segments than `limit`.  The
     // parser refuses at a named depth rather than overflowing a stack.
     // `tomlread.default_depth` is what `parse` uses.
     TooDeep(line: Int, col: Int, limit: Int)
+    // The document passed one of the `TomlLimits` other than the depth.
+    // `what` names the quantity, as `size of the document in bytes` or
+    // `number of items in one array or table`, and `limit` is the bound
+    // it passed.  The position is where the reader met it.
+    TooLarge(line: Int, col: Int, what: Str, limit: Int)
     // A lookup or a typed read asked for a key the document does not
     // have.  There is no position: the fault is in the caller's path.
     // `path` is the dotted path as the caller wrote it.
@@ -130,6 +136,7 @@ impl Error for TomlError
             UnterminatedInline(_, _)       => "an inline table or array was not closed on its line"
             UnexpectedByte(_, _, byte)     => "the byte 0x${hex2(byte)} cannot appear here"
             TooDeep(_, _, limit)           => "values are nested deeper than ${limit}"
+            TooLarge(_, _, what, limit)    => "the ${what} passes the limit of ${limit}"
             NoSuchKey(path)                => "there is no key `${path}`"
             WrongType(path, want, got)     => "`${path}` is ${article(got)}${got}, not ${article(want)}${want}"
             Transport(cause)               => "the stream failed: ${cause.message()}"
@@ -191,6 +198,7 @@ fn position(e: TomlError) -> (Int, Int)
         UnterminatedInline(l, c)   => (l, c)
         UnexpectedByte(l, c, _)    => (l, c)
         TooDeep(l, c, _)           => (l, c)
+        TooLarge(l, c, _, _)       => (l, c)
         _                          => (0 - 1, 0 - 1)
 
 // A byte as two upper-case hexadecimal digits.

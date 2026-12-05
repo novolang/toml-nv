@@ -1,0 +1,147 @@
+// growth_tests.nv — reading a document takes time in proportion to its
+// size.
+//
+// Each kind of document is read at n, 2n, 4n and 8n items, and the time
+// of a read is the fastest of three.  A reader in proportion to the
+// document takes 8 times as long for 8n items as for n; one that
+// compares each item with every earlier one takes 64 times as long.
+// The test allows 24 times over the series, and 6 times for any one
+// doubling, since a step that first takes a string past the size the
+// allocator serves from its own pools costs more than double without
+// the reader being at fault.
+//
+//     novo test tests/growth_tests.nv
+
+use std.test
+use std.str
+use std.time
+use tomlread
+use tomledit
+
+// The size of the smallest document of each kind, in items.
+fn base() -> Int
+    10000
+
+// A document of `n` items of one kind.
+fn document(kind: Str, n: Int) -> Str
+    let b = str.builder_new()
+    if kind == "inline table"
+        str.builder_append(b, "t = { ")
+    if kind == "array"
+        str.builder_append(b, "a = [")
+    if kind == "escapes"
+        str.builder_append(b, "s = \"")
+    if kind == "unicode escapes"
+        str.builder_append(b, "s = \"")
+    if kind == "dotted keys"
+        str.builder_append(b, "[t]\n")
+    for i in 0..n
+        if kind == "headers"
+            str.builder_append(b, "[t${i}]\nx = 1\n")
+        else if kind == "arrays of tables"
+            str.builder_append(b, "[[t]]\nx = ${i}\n")
+        else if kind == "keys"
+            str.builder_append(b, "k${i} = ${i}\n")
+        else if kind == "dotted keys"
+            str.builder_append(b, "a.b.k${i} = ${i}\n")
+        else if kind == "inline table"
+            if i > 0
+                str.builder_append(b, ", ")
+            str.builder_append(b, "k${i} = ${i}")
+        else if kind == "array"
+            str.builder_append(b, "${i}, ")
+        else if kind == "escapes"
+            str.builder_append(b, "\\n")
+        else if kind == "unicode escapes"
+            str.builder_append(b, "\\u00e9")
+        else if kind == "dates"
+            str.builder_append(b, "d${i} = 1979-05-27T07:32:00Z\n")
+    if kind == "inline table"
+        str.builder_append(b, " }\n")
+    if kind == "array"
+        str.builder_append(b, "]\n")
+    if kind == "escapes" or kind == "unicode escapes"
+        str.builder_append(b, "\"\n")
+    let out = str.builder_to_str(b)
+    str.builder_drop(b)
+    out
+
+// Whether the document reads, by the reader `how` names.
+fn reads(how: Str, text: Str) -> Bool
+    if how == "edit"
+        let edited = match tomledit.parse(text)
+            Ok(_)  => true
+            Err(_) => false
+        return edited
+    match tomlread.parse(text)
+        Ok(_)  => true
+        Err(_) => false
+
+// The fastest of three reads of `text`, in microseconds, and whether
+// each read succeeded.
+fn timed(how: Str, text: Str) -> (Int, Bool) [time]
+    var best = 0 - 1
+    var ok = true
+    for _ in 0..3
+        let t0 = time.ticks_us()
+        if not reads(how, text)
+            ok = false
+        let took = time.ticks_us() - t0
+        if best < 0 or took < best
+            best = took
+    (best, ok)
+
+// The times of reading `kind` at n, 2n, 4n and 8n items.
+fn series(how: Str, kind: Str, n: Int) -> [Int] [io, time]
+    var times: [Int] = []
+    var size = n
+    for _ in 0..4
+        let (t, ok) = timed(how, document(kind, size))
+        test.assert(ok)
+        // A clock tick of one microsecond is the floor of a measurement.
+        list.push(times, (if t < 1 then 1 else t))
+        size = size * 2
+    times
+
+// Whether a series keeps to the bounds above.
+fn within(kind: Str, times: [Int]) -> Bool [io]
+    for i in 1..4
+        if times[i] > times[i - 1] * 6
+            println("  ${kind}: ${times[i - 1]} us then ${times[i]} us")
+            return false
+    if times[3] > times[0] * 24
+        println("  ${kind}: ${times[0]} us for n items, ${times[3]} us for 8n")
+        return false
+    true
+
+// Read `kind` at four sizes and hold the times to the bounds above.
+// The smallest size is doubled until its read takes 10 ms, so the
+// clock's resolution and the cost of starting a read are small beside
+// it.  A series that a burst of other work on the machine pushed past
+// the bounds is measured again, up to three times in all; a reader
+// that is not in proportion to the document fails every one.
+fn check_growth(how: Str, kind: Str) [io, time]
+    test.case("${kind}, read ${how}")
+    var n = base()
+    for _ in 0..4
+        let (t, _) = timed(how, document(kind, n))
+        if t >= 10000
+            break
+        n = n * 2
+    var kept = false
+    for _ in 0..3
+        if within(kind, series(how, kind, n))
+            kept = true
+            break
+    test.assert(kept)
+
+@test
+fn test_a_read_takes_time_in_proportion_to_the_document() [io, time]
+    for kind in ["headers", "arrays of tables", "keys", "dotted keys", "inline table", "array",
+                 "escapes", "unicode escapes", "dates"]
+        check_growth("read", kind)
+
+@test
+fn test_the_editing_document_takes_time_in_proportion_to_the_document() [io, time]
+    for kind in ["headers", "keys", "dotted keys", "inline table"]
+        check_growth("edit", kind)

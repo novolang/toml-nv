@@ -34,6 +34,7 @@
 use std.bytes
 use std.str
 use tomlerror.{ TomlError }
+use tomllimits.{ TomlLimits }
 use tomlnode
 use tomlkeys
 use tomlwrite
@@ -69,6 +70,9 @@ pub struct TomlEdit
     // The dotted path of each of those leaves, in `tomlkeys.path_of`'s
     // spelling, one per pair of `spans`.
     paths: [Str]
+    // The limits the document was parsed within, which every edit reads
+    // the changed text within too.
+    limits: TomlLimits = TomlLimits {  }
 
 // Parse a document, keeping everything.
 //
@@ -84,7 +88,28 @@ pub struct TomlEdit
 //         Err(e) => println(e.message())
 // ```
 pub fn parse(text: Str) -> Result<TomlEdit, TomlError>
-    make(text, text)
+    make(text, text, TomlLimits {  })
+
+// `parse` within the limits the caller names.
+//
+// A document past one of them is `TooDeep` or `TooLarge`, as
+// `tomlread.parse_with` answers.  The document keeps the limits, and
+// every edit reads the changed text within them.  A `TomlEdit` holds
+// the dotted path of every leaf, so its memory grows with the number of
+// leaves times the length of their paths; `max_key_bytes` bounds the
+// second.
+//
+// ```novo
+// use tomledit
+// use tomllimits
+//
+// fn main() [io]
+//     match tomledit.parse_with("a = 1\n", TomlLimits { max_total_bytes: 1024 })
+//         Ok(d)  => print(tomledit.to_string(d))
+//         Err(e) => println(e.message())
+// ```
+pub fn parse_with(text: Str, limits: TomlLimits) -> Result<TomlEdit, TomlError>
+    make(text, text, limits)
 
 // The document as text.
 //
@@ -152,19 +177,19 @@ pub fn value_of(d: TomlEdit) -> TomlValue
 // ```
 pub fn set(d: TomlEdit, path: Str, value: TomlValue) -> Result<TomlEdit, TomlError>
     let segs = tomlkeys.path_segments(path)!
-    let doc = tomlparse.parse_document(d.text, 64)!
+    let doc = tomlparse.parse_document(d.text, d.limits, true)!
     let at = pair_index(doc, segs)
     let text = tomlwrite.value_to_string(value)
     if at >= 0
         let r = doc.pairs[at]
-        return make(splice(d.text, r.value_start, r.value_end, text), d.original)
+        return make(splice(d.text, r.value_start, r.value_end, text), d.original, d.limits)
     let n = list.len(segs)
     let (k, reached) = deepest(d.value, segs)
     if k == n
         return Err(WrongType(path, tomlnode.type_name(value), tomlnode.type_name(reached)))
     if tomlnode.type_of(reached) != TypeTable
         return Err(WrongType(tomlparse.path_text(segs[0:k]), "table", tomlnode.type_name(reached)))
-    make(inserted(d.text, doc, segs[0:k], segs[k:n], text), d.original)
+    make(inserted(d.text, doc, segs[0:k], segs[k:n], text), d.original, d.limits)
 
 // Remove the key at a dotted path, and the line it was on.
 //
@@ -187,7 +212,7 @@ pub fn set(d: TomlEdit, path: Str, value: TomlValue) -> Result<TomlEdit, TomlErr
 // ```
 pub fn remove(d: TomlEdit, path: Str) -> Result<TomlEdit, TomlError>
     let segs = tomlkeys.path_segments(path)!
-    let doc = tomlparse.parse_document(d.text, 64)!
+    let doc = tomlparse.parse_document(d.text, d.limits, true)!
     let at = pair_index(doc, segs)
     if at < 0
         match tomlkeys.find(d.value, path)
@@ -198,8 +223,10 @@ pub fn remove(d: TomlEdit, path: Str) -> Result<TomlEdit, TomlError>
     let r = doc.pairs[at]
     if r.section < 0
         let (from, to) = inline_extent(d.text, r.key_start, r.value_end)
-        return make(splice(d.text, from, to, ""), d.original)
-    make(splice(d.text, line_start(d.text, r.key_start), line_end(d.text, r.value_end), ""), d.original)
+        return make(splice(d.text, from, to, ""), d.original, d.limits)
+    make(splice(d.text, line_start(d.text, r.key_start), line_end(d.text, r.value_end), ""),
+        d.original,
+        d.limits)
 
 // Whether the document still renders as the bytes it was parsed from.
 //
@@ -281,7 +308,7 @@ pub fn set_comment(d: TomlEdit, path: Str, comment: Str) -> Result<TomlEdit, Tom
                 block = block + pad + "#\n"
             else
                 block = block + pad + "# " + line + "\n"
-    make(splice(d.text, from, start, block), d.original)
+    make(splice(d.text, from, start, block), d.original, d.limits)
 
 // The byte span the value at a path occupies, as `(start, end)`.
 //
@@ -327,19 +354,27 @@ pub fn position_of(d: TomlEdit, path: Str) -> (Int, Int)
         Some((s, _)) => tomlparse.line_col(d.text, s)
         None         => (0 - 1, 0 - 1)
 
-// A document from its text, with the spans of its leaves.
-fn make(text: Str, original: Str) -> Result<TomlEdit, TomlError>
-    let doc = tomlparse.parse_document(text, 64)!
+// A document from its text, with the spans of its leaves.  The first
+// pair recorded at each path is found through a map, so building the
+// spans takes time in proportion to the paths written out.
+fn make(text: Str, original: Str, limits: TomlLimits) -> Result<TomlEdit, TomlError>
+    let doc = tomlparse.parse_document(text, limits, true)!
+    var first: HashMap<Str, Int> = HashMap.new()
+    for i in 0..list.len(doc.pairs)
+        let key = tomlparse.path_text(doc.pairs[i].segs)
+        if not first.has(key)
+            first.set(key, i)
     var spans: [Int] = []
     var paths: [Str] = []
     for p in tomlkeys.paths(doc.value)
-        for r in doc.pairs
-            if tomlparse.path_text(r.segs) == p
-                list.push(spans, r.value_start)
-                list.push(spans, r.value_end)
+        match first.get(p)
+            Some(i) =>
+                list.push(spans, doc.pairs[i].value_start)
+                list.push(spans, doc.pairs[i].value_end)
                 list.push(paths, p)
-                break
-    Ok(TomlEdit { text: text, original: original, value: doc.value, spans: spans, paths: paths })
+            None    => ()
+    Ok(TomlEdit { text: text, original: original, value: doc.value, spans: spans, paths: paths,
+                  limits: limits })
 
 // The index of the recorded pair at `segs`, or -1.
 fn pair_index(doc: Parsed, segs: [Str]) -> Int
@@ -480,7 +515,7 @@ fn inline_extent(text: Str, from: Int, to: Int) -> (Int, Int)
 fn anchor_of(d: TomlEdit, path: Str) -> (Int, Int)
     match tomlkeys.path_segments(path)
         Ok(segs) =>
-            let doc = match tomlparse.parse_document(d.text, 64)
+            let doc = match tomlparse.parse_document(d.text, d.limits, true)
                 Ok(x)  => x
                 Err(_) =>
                     return (0 - 1, 0 - 1)
